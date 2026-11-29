@@ -1,0 +1,425 @@
+import { useCallback, useEffect, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import { LogOut, ScanLine } from "lucide-react";
+import {
+  Banner,
+  Button,
+  EmptyState,
+  Field,
+  Modal,
+  Pill,
+  Spinner,
+  TextInput,
+  Textarea,
+} from "../components/ui";
+import { LogoMark } from "../components/ui";
+import { api, ApiError } from "../lib/api";
+import {
+  attendanceTone,
+  clockTime,
+  dateTimeToIso,
+  localDateTimeInput,
+} from "../lib/attendance";
+import { clearDeskSession, getDeskSession, setDeskSession } from "../lib/deskSession";
+import { naira } from "../lib/format";
+import { tokens } from "../lib/tokens";
+import type {
+  DeskFeedResponse,
+  DeskLoginResponse,
+  DeskSession,
+  DeskShift,
+  DeskTokenResponse,
+} from "../types";
+
+export function DeskPage() {
+  const [session, setSession] = useState<DeskSession | null>(() => getDeskSession());
+  const [deviceId, setDeviceId] = useState("");
+  const [secret, setSecret] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [feed, setFeed] = useState<DeskFeedResponse | null>(null);
+  const [qr, setQr] = useState<DeskTokenResponse | null>(null);
+  const [qrLoadedAt, setQrLoadedAt] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const [manualShift, setManualShift] = useState<DeskShift | null>(null);
+  const [manualSignIn, setManualSignIn] = useState("");
+  const [manualSignOut, setManualSignOut] = useState("");
+  const [manualNote, setManualNote] = useState("");
+  const [manualBusy, setManualBusy] = useState(false);
+
+  const load = useCallback(async (active: DeskSession) => {
+    try {
+      const [nextFeed, nextQr] = await Promise.all([
+        api<DeskFeedResponse>("/desk/feed", {
+          token: active.token,
+          auth: false,
+        }),
+        api<DeskTokenResponse>("/desk/token", {
+          token: active.token,
+          auth: false,
+        }),
+      ]);
+      setFeed(nextFeed);
+      setQr(nextQr);
+      setQrLoadedAt(Date.now());
+      setError("");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearDeskSession();
+        setSession(null);
+        setLoginError("This desk session expired. Sign in again.");
+        return;
+      }
+      setError(err instanceof ApiError ? err.message : "Could not load the desk screen.");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    void load(session);
+    const feedTimer = window.setInterval(() => void load(session), 15_000);
+    const qrTimer = window.setInterval(() => void load(session), 20_000);
+    const clockTimer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      window.clearInterval(feedTimer);
+      window.clearInterval(qrTimer);
+      window.clearInterval(clockTimer);
+    };
+  }, [session, load]);
+
+  const login = async () => {
+    setLoginBusy(true);
+    setLoginError("");
+    try {
+      const response = await api<DeskLoginResponse>("/desk/login", {
+        method: "POST",
+        auth: false,
+        body: { deviceId: deviceId.trim(), secret: secret.trim() },
+      });
+      setDeskSession(response);
+      setSession(response);
+      setSecret("");
+    } catch (err) {
+      setLoginError(err instanceof ApiError ? err.message : "Could not sign in this desk device.");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const signOut = () => {
+    clearDeskSession();
+    setSession(null);
+    setFeed(null);
+    setQr(null);
+    setError("");
+  };
+
+  const openManual = (shift: DeskShift) => {
+    setManualShift(shift);
+    setManualSignIn(shift.signInAt ? "" : localDateTimeInput());
+    setManualSignOut(!shift.signInAt || shift.signOutAt ? "" : localDateTimeInput());
+    setManualNote("");
+    setError("");
+  };
+
+  const saveManual = async () => {
+    if (!session || !manualShift) return;
+    const signInAt = dateTimeToIso(manualSignIn);
+    const signOutAt = dateTimeToIso(manualSignOut);
+    if (!signInAt && !signOutAt) {
+      setError("Enter a sign-in or sign-out time.");
+      return;
+    }
+    setManualBusy(true);
+    setError("");
+    try {
+      await api("/attendance/manual", {
+        method: "POST",
+        token: session.token,
+        auth: false,
+        body: {
+          source: "desk",
+          assignmentId: manualShift.assignmentId,
+          signInAt,
+          signOutAt,
+          note: manualNote.trim() || null,
+        },
+      });
+      setManualShift(null);
+      await load(session);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not save attendance.");
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
+  if (!session) {
+    return (
+      <div
+        className="flex min-h-screen items-center justify-center px-4"
+        style={{ background: tokens.bg }}
+      >
+        <div
+          className="w-full max-w-md rounded-2xl p-6 shadow-sm"
+          style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+        >
+          <div className="mb-5 flex items-center gap-3">
+            <LogoMark size={38} />
+            <div>
+              <div className="text-lg font-extrabold" style={{ color: tokens.ink }}>
+                Front desk
+              </div>
+              <div className="text-xs" style={{ color: tokens.muted }}>
+                Attendance sync device
+              </div>
+            </div>
+          </div>
+          {loginError ? (
+            <div className="mb-3">
+              <Banner tone="error">{loginError}</Banner>
+            </div>
+          ) : null}
+          <div className="flex flex-col gap-4">
+            <Field label="Desk device ID" required>
+              <TextInput
+                value={deviceId}
+                onChange={(event) => setDeviceId(event.target.value)}
+                placeholder="Paste the device ID"
+              />
+            </Field>
+            <Field label="Device secret" required>
+              <TextInput
+                type="password"
+                value={secret}
+                onChange={(event) => setSecret(event.target.value)}
+                placeholder="Paste the one-time secret"
+              />
+            </Field>
+            <Button
+              variant="primary"
+              loading={loginBusy}
+              disabled={!deviceId.trim() || !secret.trim()}
+              onClick={() => void login()}
+            >
+              Open front desk
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const refreshMs = qr?.refreshInMs ?? 20_000;
+  const remaining = Math.max(0, 100 - ((now - qrLoadedAt) / refreshMs) * 100);
+
+  return (
+    <div className="min-h-screen" style={{ background: tokens.bg }}>
+      <header
+        className="sticky top-0 z-20"
+        style={{ background: tokens.surface, borderBottom: `1px solid ${tokens.border}` }}
+      >
+        <div className="mx-auto flex max-w-6xl items-center gap-3 px-5 py-3">
+          <LogoMark size={32} />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-extrabold" style={{ color: tokens.ink }}>
+              {feed?.hospitalName ?? "Locum Sync"}
+            </div>
+            <div className="truncate text-[11px]" style={{ color: tokens.muted }}>
+              {session.device.name} · Front desk
+            </div>
+          </div>
+          <Button size="sm" variant="ghost" icon={<LogOut size={14} />} onClick={signOut}>
+            Sign out
+          </Button>
+        </div>
+      </header>
+
+      <main className="mx-auto grid max-w-6xl gap-5 px-5 py-6 lg:grid-cols-[minmax(320px,420px)_1fr]">
+        <section
+          className="rounded-2xl p-6 text-center shadow-sm"
+          style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+        >
+          <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
+            Staff sign-in / sign-out
+          </div>
+          <div className="mt-1 text-xs" style={{ color: tokens.muted }}>
+            Ask the doctor to scan this code with their Locum Sync app.
+          </div>
+          <div className="mt-5 flex justify-center">
+            {qr ? (
+              <div className="rounded-2xl bg-white p-4" style={{ border: `1px solid ${tokens.border}` }}>
+                <QRCodeSVG value={qr.token} size={220} level="M" includeMargin={false} />
+              </div>
+            ) : (
+              <div className="flex h-[252px] w-[252px] items-center justify-center rounded-2xl">
+                <Spinner label="Preparing code" />
+              </div>
+            )}
+          </div>
+          <div className="mt-5">
+            <div
+              className="h-2 overflow-hidden rounded-full"
+              style={{ background: tokens.staffed }}
+            >
+              <div
+                className="h-full rounded-full transition-all"
+                style={{
+                  width: `${Math.min(100, Math.max(0, remaining))}%`,
+                  background: tokens.primary,
+                }}
+              />
+            </div>
+            <div className="mt-2 text-[11px]" style={{ color: tokens.muted }}>
+              New code in {Math.max(0, Math.ceil((refreshMs - (now - qrLoadedAt)) / 1000))}s
+            </div>
+          </div>
+        </section>
+
+        <div className="flex flex-col gap-5">
+          {error ? <Banner tone="error">{error}</Banner> : null}
+
+          <section
+            className="rounded-2xl p-5 shadow-sm"
+            style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+          >
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
+                  Today’s shifts
+                </div>
+                <div className="text-xs" style={{ color: tokens.muted }}>
+                  Use manual entry only when the QR code is not working.
+                </div>
+              </div>
+              <Pill tone="blue">{feed?.shifts.length ?? 0} listed</Pill>
+            </div>
+            {!feed ? (
+              <Spinner label="Loading today’s shifts" />
+            ) : feed.shifts.length === 0 ? (
+              <EmptyState
+                icon={<ScanLine size={20} />}
+                title="No shifts today"
+                body="Claimed shifts for today will appear here."
+              />
+            ) : (
+              <div className="flex flex-col gap-2">
+                {feed.shifts.map((shift) => (
+                  <div
+                    key={shift.assignmentId}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-3"
+                    style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold" style={{ color: tokens.ink }}>
+                          {shift.staffName}
+                        </span>
+                        <Pill tone={attendanceTone(shift.state)}>{shift.state}</Pill>
+                        {shift.flagged ? <Pill tone="open">Flagged</Pill> : null}
+                      </div>
+                      <div className="mt-1 text-[11px]" style={{ color: tokens.muted }}>
+                        {shift.unitName} · {clockTime(shift.startTime)}–{clockTime(shift.endTime)} ·{" "}
+                        {shift.rosterName} · {naira(shift.payNgn)}
+                      </div>
+                      <div className="mt-0.5 text-[11px]" style={{ color: tokens.muted }}>
+                        {shift.signInAt ? `In ${clockTime(shift.signInAt)}` : "Not signed in"}
+                        {shift.signOutAt ? ` · Out ${clockTime(shift.signOutAt)}` : ""}
+                      </div>
+                    </div>
+                    <Button size="sm" variant="secondary" onClick={() => openManual(shift)}>
+                      Manual entry
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section
+            className="rounded-2xl p-5 shadow-sm"
+            style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+          >
+            <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
+              Live activity
+            </div>
+            <div className="text-xs" style={{ color: tokens.muted }}>
+              Updates every 15 seconds.
+            </div>
+            {!feed || feed.feed.length === 0 ? (
+              <div className="py-6 text-center text-xs" style={{ color: tokens.muted }}>
+                No sign-ins or sign-outs yet today.
+              </div>
+            ) : (
+              <div className="mt-3 flex flex-col gap-2">
+                {feed.feed.map((item, index) => (
+                  <div
+                    key={`${item.eventType}-${item.eventAt}-${index}`}
+                    className="flex items-center justify-between gap-3 rounded-xl px-3 py-2"
+                    style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold" style={{ color: tokens.ink }}>
+                        {item.staffName} · {item.eventType === "sign_in" ? "signed in" : "signed out"}
+                      </div>
+                      <div className="truncate text-[11px]" style={{ color: tokens.muted }}>
+                        {item.unitName} · {item.rosterName}
+                        {item.late ? " · late" : ""}
+                        {item.method && item.method !== "qr" ? ` · ${item.method}` : ""}
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-xs font-bold" style={{ color: tokens.primary }}>
+                      {clockTime(item.eventAt)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </main>
+
+      <Modal
+        open={Boolean(manualShift)}
+        title="Manual attendance"
+        subtitle={manualShift ? `${manualShift.staffName} · ${manualShift.unitName}` : undefined}
+        onClose={() => setManualShift(null)}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setManualShift(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" loading={manualBusy} onClick={() => void saveManual()}>
+              Save entry
+            </Button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <Field label="Sign-in time" hint="Leave blank if only recording sign-out.">
+            <TextInput
+              type="datetime-local"
+              value={manualSignIn}
+              onChange={(event) => setManualSignIn(event.target.value)}
+            />
+          </Field>
+          <Field label="Sign-out time" hint="Leave blank if only recording sign-in.">
+            <TextInput
+              type="datetime-local"
+              value={manualSignOut}
+              onChange={(event) => setManualSignOut(event.target.value)}
+            />
+          </Field>
+          <Field label="Note" hint="Optional. Manual entries are always flagged.">
+            <Textarea
+              value={manualNote}
+              onChange={(event) => setManualNote(event.target.value)}
+              placeholder="Why was manual entry needed?"
+            />
+          </Field>
+        </div>
+      </Modal>
+    </div>
+  );
+}
