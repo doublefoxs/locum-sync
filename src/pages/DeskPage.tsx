@@ -56,6 +56,7 @@ export function DeskPage() {
           auth: false,
         }),
         api<DeskTokenResponse>("/desk/token", {
+          method: "POST",
           token: active.token,
           auth: false,
         }),
