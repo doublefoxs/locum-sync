@@ -105,4 +105,14 @@ button {
   .finance-card-view {
     display: block;
   }
+
+  /* Netlify injects its free-plan badge with a very high z-index at bottom-right.
+     On phones that covers the primary action in bottom sheets (e.g. Confirm claim),
+     so park it bottom-left and shrink it slightly. */
+  #nl-badge-frame {
+    left: 6px !important;
+    right: auto !important;
+    transform: scale(0.75) !important;
+    transform-origin: bottom left !important;
+  }
 }
