@@ -5,6 +5,41 @@ export function naira(value: number): string {
   return `\u20A6${Math.max(0, value).toLocaleString("en-NG")}`;
 }
 
+const HONORIFICS = new Set([
+  "dr",
+  "dr.",
+  "mr",
+  "mr.",
+  "mrs",
+  "mrs.",
+  "ms",
+  "ms.",
+  "miss",
+  "prof",
+  "prof.",
+  "professor",
+]);
+
+/**
+ * Short label for a person on a narrow board cell: their first name, keeping a
+ * leading honorific so it reads "Dr. Amina" instead of the useless "Dr.".
+ */
+export function shortName(fullName: string | null | undefined): string {
+  const parts = (fullName ?? "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "";
+  const first = parts[0];
+  if (!HONORIFICS.has(first.toLowerCase())) return first;
+  const given = parts[1];
+  if (!given) return first;
+  const title = first.endsWith(".")
+    ? first
+    : `${first.charAt(0).toUpperCase()}${first.slice(1).toLowerCase()}.`;
+  // Titles are normalised; the given name only gets its first letter fixed up
+  // so "dr amina" reads "Dr. Amina".
+  const head = given.charAt(0).toUpperCase() + given.slice(1);
+  return `${title} ${head}`;
+}
+
 export function monthLabel(month: string): string {
   const [year, monthNumber] = month.split("-").map(Number);
   return format(new Date(year, monthNumber - 1, 1), "MMMM yyyy");
@@ -67,9 +102,12 @@ export function durationLabel(minutes: number): string {
 }
 
 export function initials(name: string): string {
-  return name
+  // Skip honorifics so "Dr. Amina Yusuf" reads AY, not DA.
+  const parts = name
     .split(/\s+/)
-    .filter(Boolean)
+    .filter((part) => part.length > 0 && !HONORIFICS.has(part.toLowerCase()));
+  if (parts.length === 0) return name.trim().charAt(0).toUpperCase();
+  return parts
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase() ?? "")
     .join("");
