@@ -35,6 +35,15 @@ function notificationTitle(notification: AppNotification): string {
     case "reconfirm_needed":
       return "A shift you claimed has changed";
     case "slot_released":
+      if (
+        text(payload, "reason") === "declined_reconfirmation" &&
+        text(payload, "staffName")
+      ) {
+        return `${text(payload, "staffName")} declined a shift change`;
+      }
+      if (text(payload, "staffName")) {
+        return `${text(payload, "staffName")} released a shift`;
+      }
       return text(payload, "releasedByName")
         ? "You were removed from a shift"
         : `${text(payload, "unitName")} was released`;
@@ -58,6 +67,9 @@ function notificationBody(notification: AppNotification): string {
     case "slot_released":
       if (text(payload, "reason") === "declined_reconfirmation") {
         return "The staff member declined after a change.";
+      }
+      if (text(payload, "staffName")) {
+        return `${text(payload, "staffName")} gave up a shift on ${text(payload, "unitName")} — it needs filling.`;
       }
       return text(payload, "releasedByName")
         ? `${text(payload, "releasedByName")} removed you from this shift.`

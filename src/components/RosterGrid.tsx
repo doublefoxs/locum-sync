@@ -10,7 +10,11 @@ import {
 import {
   CalendarDays,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  GripVertical,
+  ListChecks,
   Minus,
   Pencil,
   Plus,
@@ -18,10 +22,16 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { dateLabel, isDateKey, naira } from "../lib/format";
+import { dateLabel, isDateKey, naira, shortName } from "../lib/format";
+import { boardColumnWidths, canSelectCell, cellDate } from "../lib/grid";
 import { tokens } from "../lib/tokens";
 import type { BoardSlot, BoardUnit } from "../types";
-import { Button, EmptyState } from "./ui";
+import { Button, EmptyState, Modal } from "./ui";
+
+/** How long a press must be held before a shift opens (ms). */
+const HOLD_MS = 450;
+/** Pointer travel allowed before a hold is treated as a scroll instead. */
+const HOLD_MOVE_TOLERANCE = 10;
 
 type Cell = {
   unit: BoardUnit;
@@ -40,6 +50,9 @@ type RosterGridProps = {
   onEditUnit?: (unit: BoardUnit) => void;
   onRemoveUnit?: (unit: BoardUnit) => void;
   onBulkMark?: (cells: { unitId: string; date: string }[]) => Promise<void> | void;
+  onBulkVacate?: (slotIds: string[]) => Promise<void> | void;
+  onBulkClaim?: (slotIds: string[]) => Promise<void> | void;
+  onReorderUnits?: (unitIds: string[]) => Promise<void> | void;
   onAddUnit?: () => void;
   busy?: boolean;
 };
@@ -64,11 +77,30 @@ export function RosterGrid({
   onEditUnit,
   onRemoveUnit,
   onBulkMark,
+  onBulkVacate,
+  onBulkClaim,
+  onReorderUnits,
   onAddUnit,
   busy,
 }: RosterGridProps) {
   const dates = useMemo(() => monthDates(month), [month]);
-  const tableMinWidth = 86 + units.length * 122;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    const update = () => setContainerWidth(element.clientWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  // On phones, size the columns so four units are visible in portrait without
+  // rotating. Wider boards keep scrolling horizontally.
+  const { compact, dateColWidth, unitColWidth, tableMinWidth } =
+    boardColumnWidths(containerWidth, units.length);
   const slotsByCell = useMemo(() => {
     const map = new Map<string, BoardSlot[]>();
     for (const slot of slots) {
@@ -102,18 +134,54 @@ export function RosterGrid({
   );
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [dragging, setDragging] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [pending, setPending] = useState<"create" | "vacate" | "claim" | null>(
+    null,
+  );
   const [bulkBusy, setBulkBusy] = useState(false);
-  const selectedRef = useRef(selected);
-  const draggingRef = useRef(dragging);
+  const draggingRef = useRef(false);
   const headerScrollRef = useRef<HTMLDivElement>(null);
 
+  // Press-and-hold is what opens a shift. A plain tap does nothing in the
+  // normal view: the board is dense, and stray touches were opening dialogs.
+  // Only touch devices get this — computers keep single click.
+  const [touchDevice, setTouchDevice] = useState(false);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const [holdingKey, setHoldingKey] = useState<string | null>(null);
+
+  const cancelHold = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdOriginRef.current = null;
+    setHoldingKey(null);
+  }, []);
+
+  const beginHold = useCallback(
+    (cell: Cell) => {
+      setHoldingKey(`${cell.unit.id}|${cell.date}`);
+      holdTimerRef.current = window.setTimeout(() => {
+        holdTimerRef.current = null;
+        holdOriginRef.current = null;
+        setHoldingKey(null);
+        // Haptic tick so the person feels the hold register.
+        navigator.vibrate?.(20);
+        onCellClick(cell.unit, cell.date, cell.slot);
+      }, HOLD_MS);
+    },
+    [onCellClick],
+  );
+
   useEffect(() => {
-    selectedRef.current = selected;
-  }, [selected]);
-  useEffect(() => {
-    draggingRef.current = dragging;
-  }, [dragging]);
+    // Never carry a selection across months or between admin/staff boards.
+    setSelected(new Set());
+    draggingRef.current = false;
+    cancelHold();
+  }, [month, role, cancelHold]);
+
+  useEffect(() => () => cancelHold(), [cancelHold]);
 
   const cellFor = useCallback(
     (unit: BoardUnit, date: string): Cell => ({
@@ -135,21 +203,43 @@ export function RosterGrid({
     return true;
   };
 
+  // Anything a staff member can open: a shift to claim, or their own shift to
+  // look at and release. Admins can open every cell.
+  const openable = (cell: Cell): boolean =>
+    role === "admin" || Boolean(cell.slot?.myAssignmentId) || eligible(cell);
+
+  // One shift per date: rows are days, and two units on the same day usually
+  // overlap in time, so only one cell per row can ever be part of a selection.
+  const rowTaken = (date: string): boolean => {
+    for (const key of selected) {
+      if (cellDate(key) === date) return true;
+    }
+    return false;
+  };
+
+  const selectable = (cell: Cell): boolean =>
+    canSelectCell(
+      { unitId: cell.unit.id, date: cell.date },
+      selected,
+      role === "admin" ? true : eligible(cell),
+    );
+
+  // Touch devices require a hold to open a shift; computers keep single click.
+  const staffMustHold = role === "staff" && touchDevice;
+
   useEffect(() => {
-    if (!dragging) return;
+    if (typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia("(pointer: coarse)");
+    const update = () => setTouchDevice(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
     const onUp = () => {
-      if (!draggingRef.current) return;
-      setDragging(false);
-      const current = selectedRef.current;
-      if (current.size === 1) {
-        const key = [...current][0];
-        const [unitId, date] = key.split("|");
-        const unit = units.find((item) => item.id === unitId);
-        if (unit) {
-          setSelected(new Set());
-          onCellClick(unit, date, pickSlot(key));
-        }
-      }
+      draggingRef.current = false;
+      cancelHold();
     };
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -157,27 +247,60 @@ export function RosterGrid({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, [dragging, onCellClick, pickSlot, units]);
+  }, [cancelHold]);
+
+  const toggleSelected = (key: string) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const start = (
     event: ReactPointerEvent<HTMLDivElement>,
     cell: Cell,
   ) => {
     if (busy || event.button !== 0) return;
-    if (!eligible(cell)) return;
-    if (role === "staff") {
-      onCellClick(cell.unit, cell.date, cell.slot);
+
+    if (selectMode) {
+      // Multi-select stays tap-based so drag-to-select keeps working.
+      if (!selectable(cell)) return;
+      draggingRef.current = true;
+      toggleSelected(`${cell.unit.id}|${cell.date}`);
       return;
     }
-    const key = `${cell.unit.id}|${cell.date}`;
-    draggingRef.current = true;
-    setDragging(true);
-    setSelected(new Set([key]));
+
+    if (!openable(cell)) return;
+
+    if (staffMustHold) {
+      // Staff on a touch device press and hold — a bare tap must not open
+      // anything. On a computer the old single click still applies.
+      cancelHold();
+      holdOriginRef.current = { x: event.clientX, y: event.clientY };
+      beginHold(cell);
+      return;
+    }
+
+    onCellClick(cell.unit, cell.date, cell.slot);
+  };
+
+  // Moving the pointer while held means the person is scrolling, not holding.
+  const move = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const origin = holdOriginRef.current;
+    if (holdTimerRef.current === null || !origin) return;
+    if (
+      Math.abs(event.clientX - origin.x) > HOLD_MOVE_TOLERANCE ||
+      Math.abs(event.clientY - origin.y) > HOLD_MOVE_TOLERANCE
+    ) {
+      cancelHold();
+    }
   };
 
   const enter = (cell: Cell) => {
-    if (role === "staff" || !dragging || busy) return;
-    if (!eligible(cell)) return;
+    if (!selectMode || !draggingRef.current || busy) return;
+    if (!selectable(cell)) return;
     const key = `${cell.unit.id}|${cell.date}`;
     setSelected((previous) => {
       if (previous.has(key)) return previous;
@@ -189,18 +312,50 @@ export function RosterGrid({
 
   const clearSelection = () => {
     setSelected(new Set());
-    setDragging(false);
+    draggingRef.current = false;
+  };
+
+  const toggleSelectMode = () => {
+    clearSelection();
+    setPending(null);
+    setSelectMode((previous) => !previous);
+  };
+
+  const [dragUnitId, setDragUnitId] = useState<string | null>(null);
+  const [dragOverUnitId, setDragOverUnitId] = useState<string | null>(null);
+
+  const moveUnit = (unitId: string, delta: number) => {
+    if (busy || !onReorderUnits) return;
+    const from = units.findIndex((unit) => unit.id === unitId);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= units.length) return;
+    const next = [...units];
+    [next[from], next[to]] = [next[to], next[from]];
+    void onReorderUnits(next.map((unit) => unit.id));
+  };
+
+  const dropUnit = (targetId: string) => {
+    const sourceId = dragUnitId;
+    setDragUnitId(null);
+    setDragOverUnitId(null);
+    if (!sourceId || sourceId === targetId || busy || !onReorderUnits) return;
+    const from = units.findIndex((unit) => unit.id === sourceId);
+    const to = units.findIndex((unit) => unit.id === targetId);
+    if (from < 0 || to < 0) return;
+    const next = [...units];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    void onReorderUnits(next.map((unit) => unit.id));
   };
 
   const columnKeys = (unit: BoardUnit) =>
     dates
-      .filter((date) => eligible(cellFor(unit, date)))
+      .filter((date) => selectable(cellFor(unit, date)))
       .map((date) => `${unit.id}|${date}`);
 
   const selectColumn = (unit: BoardUnit) => {
     const keys = columnKeys(unit);
     if (keys.length === 0) return;
-    setDragging(false);
     setSelected((previous) => {
       const allSelected = keys.every((key) => previous.has(key));
       const next = new Set(previous);
@@ -227,17 +382,44 @@ export function RosterGrid({
     return result;
   }, [selected, units, cellFor]);
 
-  const confirmBulk = async () => {
-    if (selectedCells.length === 0) return;
+  const vacantCells = selectedCells.filter(
+    (cell) => cell.slot && cell.slot.taken > 0,
+  );
+  const emptyCells = selectedCells.filter((cell) => !cell.slot);
+  const claimCells = selectedCells.filter(
+    (cell) => cell.slot && eligible(cell),
+  );
+  const releasedSeats = vacantCells.reduce(
+    (sum, cell) => sum + (cell.slot?.taken ?? 0),
+    0,
+  );
+
+  const confirmPending = async () => {
+    if (!pending) return;
     setBulkBusy(true);
     try {
-      await onBulkMark?.(
-        selectedCells.map((cell) => ({
-          unitId: cell.unit.id,
-          date: cell.date,
-        })),
-      );
+      if (pending === "vacate") {
+        await onBulkVacate?.(
+          vacantCells.map((cell) => (cell.slot as BoardSlot).id),
+        );
+      } else if (pending === "create") {
+        await onBulkMark?.(
+          emptyCells.map((cell) => ({
+            unitId: cell.unit.id,
+            date: cell.date,
+          })),
+        );
+      } else {
+        await onBulkClaim?.(
+          claimCells.map((cell) => (cell.slot as BoardSlot).id),
+        );
+      }
       clearSelection();
+      setPending(null);
+    } catch {
+      // Close the dialog so the page-level error banner is visible. Keep the
+      // selection so the admin can retry without rebuilding it.
+      setPending(null);
     } finally {
       setBulkBusy(false);
     }
@@ -299,15 +481,15 @@ export function RosterGrid({
     }
 
     if (full) {
-      const firstName = slot.claimants?.[0]?.fullName.trim().split(/\s+/)[0];
+      const name = shortName(slot.claimants?.[0]?.fullName);
       return {
         bg: tokens.primaryTint,
         border: tokens.primary,
         color: tokens.primary,
-        label: firstName
+        label: name
           ? slot.taken > 1
-            ? `${firstName} +${slot.taken - 1}`
-            : firstName
+            ? `${name} +${slot.taken - 1}`
+            : name
           : slot.capacity > 1
             ? `Filled (${slot.taken}/${slot.capacity})`
             : "Filled",
@@ -316,19 +498,26 @@ export function RosterGrid({
       };
     }
 
-    const targetName =
+    const targetList =
       role === "admin" && slot.targetNames?.length
-        ? slot.targetNames.join(", ")
-        : null;
+        ? slot.targetNames.map(shortName).filter(Boolean)
+        : [];
+    const seatedName =
+      slot.taken > 0 ? shortName(slot.claimants?.[0]?.fullName) : "";
     return {
       bg: tokens.amberTint,
       border: tokens.amberBorder,
       color: tokens.amberInk,
-      label: targetName
-        ? `Only ${targetName.split(" ")[0]}`
-        : slot.capacity > 1
-          ? `Needs cover (${slot.taken}/${slot.capacity})`
-          : "Needs cover",
+      label:
+        targetList.length > 0
+          ? targetList.length > 1
+            ? `Only ${targetList[0]} +${targetList.length - 1}`
+            : `Only ${targetList[0]}`
+          : seatedName
+            ? `${seatedName} ${slot.taken}/${slot.capacity}`
+            : slot.capacity > 1
+              ? `Needs cover (${slot.taken}/${slot.capacity})`
+              : "Needs cover",
       cursor: "pointer",
       icon: targeted ? <Zap size={11} /> : null,
     };
@@ -373,57 +562,140 @@ export function RosterGrid({
             left: 0,
             zIndex: 3,
             background: tokens.surface,
-            minWidth: 86,
+            minWidth: dateColWidth,
             textAlign: "left",
-            padding: "10px 10px",
-            fontSize: 11,
+            padding: compact ? "8px 4px" : "10px 10px",
+            fontSize: compact ? 10 : 11,
             color: tokens.muted,
             borderBottom: `1px solid ${tokens.border}`,
           }}
         >
           Date
         </th>
-        {units.map((unit) => (
-          <th
-            key={unit.id}
-            style={{
-              minWidth: 122,
-              padding: "8px 8px",
-              textAlign: "left",
-              borderBottom: `1px solid ${tokens.border}`,
-              verticalAlign: "top",
-            }}
-          >
-            <div className="flex items-start justify-between gap-1">
-              <div className="min-w-0">
-                <div className="truncate text-xs font-bold" style={{ color: tokens.ink }}>
+        {units.map((unit, index) => {
+          const isDropTarget = dragOverUnitId === unit.id;
+          return (
+            <th
+              key={unit.id}
+              onDragOver={
+                role === "admin"
+                  ? (event) => {
+                      event.preventDefault();
+                      setDragOverUnitId(unit.id);
+                    }
+                  : undefined
+              }
+              onDragLeave={
+                role === "admin"
+                  ? () =>
+                      setDragOverUnitId((current) =>
+                        current === unit.id ? null : current,
+                      )
+                  : undefined
+              }
+              onDrop={
+                role === "admin"
+                  ? (event) => {
+                      event.preventDefault();
+                      dropUnit(unit.id);
+                    }
+                  : undefined
+              }
+              style={{
+                minWidth: unitColWidth,
+                padding: compact ? "6px 4px" : "8px 8px",
+                textAlign: "left",
+                borderBottom: `1px solid ${tokens.border}`,
+                borderTop: `2px solid ${
+                  isDropTarget ? tokens.primary : "transparent"
+                }`,
+                verticalAlign: "top",
+                background: isDropTarget ? tokens.primaryTint : undefined,
+              }}
+            >
+              <div className="flex flex-col gap-1">
+                <div
+                  className="truncate text-xs font-bold"
+                  style={{ color: tokens.ink }}
+                  title={unit.name}
+                >
                   {unit.name}
                 </div>
-                <div className="text-[10px] font-normal" style={{ color: tokens.muted }}>
+                <div
+                  className="truncate text-[10px] font-normal"
+                  style={{ color: tokens.muted }}
+                >
                   {unit.durationLabel}
                 </div>
-                <div className="text-[10px] font-semibold" style={{ color: unit.defaultPayNgn > 0 ? tokens.primary : tokens.amberInk }}>
-                  {unit.defaultPayNgn > 0 ? naira(unit.defaultPayNgn) : "Pay not set"}
+                <div
+                  className="truncate text-[10px] font-semibold"
+                  style={{
+                    color:
+                      unit.defaultPayNgn > 0 ? tokens.primary : tokens.amberInk,
+                  }}
+                >
+                  {unit.defaultPayNgn > 0
+                    ? naira(unit.defaultPayNgn)
+                    : "Pay not set"}
                 </div>
-              </div>
-              <div className="flex shrink-0 flex-col items-end gap-1">
                 {role === "admin" ? (
-                  <button
-                    type="button"
-                    title={`Select all ${unit.name} cells`}
-                    onClick={() => selectColumn(unit)}
-                    className="rounded px-1 text-[10px] font-bold"
-                    style={{ color: columnFullySelected(unit) ? tokens.blue : tokens.muted }}
-                  >
-                    {columnFullySelected(unit) ? "None" : "All"}
-                  </button>
-                ) : null}
-                {role === "admin" ? (
-                  <>
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    <span
+                      draggable={!busy}
+                      title={`Drag ${unit.name} to reorder`}
+                      onDragStart={() => setDragUnitId(unit.id)}
+                      onDragEnd={() => {
+                        setDragUnitId(null);
+                        setDragOverUnitId(null);
+                      }}
+                      style={{
+                        color: tokens.muted,
+                        cursor: busy ? "not-allowed" : "grab",
+                        display: "inline-flex",
+                      }}
+                    >
+                      <GripVertical size={12} />
+                    </span>
+                    <button
+                      type="button"
+                      title={`Move ${unit.name} left`}
+                      disabled={index === 0 || busy}
+                      onClick={() => moveUnit(unit.id, -1)}
+                      className="rounded p-0.5 disabled:opacity-30"
+                      style={{ color: tokens.muted }}
+                    >
+                      <ChevronLeft size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      title={`Move ${unit.name} right`}
+                      disabled={index === units.length - 1 || busy}
+                      onClick={() => moveUnit(unit.id, 1)}
+                      className="rounded p-0.5 disabled:opacity-30"
+                      style={{ color: tokens.muted }}
+                    >
+                      <ChevronRight size={12} />
+                    </button>
+                    {selectMode ? (
+                      <button
+                        type="button"
+                        title={`Select all ${unit.name} cells`}
+                        onClick={() => selectColumn(unit)}
+                        className="rounded px-1 text-[10px] font-bold"
+                        style={{
+                          color: columnFullySelected(unit)
+                            ? tokens.blue
+                            : tokens.muted,
+                        }}
+                      >
+                        {columnFullySelected(unit) ? "None" : "All"}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       title={`Edit ${unit.name}`}
                       onClick={() => onEditUnit?.(unit)}
+                      className="rounded p-0.5"
                       style={{ color: tokens.muted }}
                     >
                       <Pencil size={12} />
@@ -432,52 +704,85 @@ export function RosterGrid({
                       type="button"
                       title={`Remove ${unit.name}`}
                       onClick={() => onRemoveUnit?.(unit)}
+                      className="rounded p-0.5"
                       style={{ color: tokens.muted }}
                     >
                       <Trash2 size={12} />
                     </button>
-                  </>
+                  </div>
                 ) : null}
               </div>
-            </div>
-          </th>
-        ))}
+            </th>
+          );
+        })}
       </tr>
     </thead>
   );
 
   return (
     <>
-      {role === "admin" && selected.size > 1 ? (
+      {selectMode && selected.size > 0 ? (
         <div
           className="fixed left-1/2 top-3 z-50 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 rounded-xl px-4 py-3 shadow-lg"
           style={{ background: tokens.ink }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-white">
-              {selected.size} cells selected
+              {selected.size} {selected.size === 1 ? "cell" : "cells"} selected
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={clearSelection}
                 className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold text-white/80"
               >
-                <X size={13} /> Cancel
+                <X size={13} /> Clear
               </button>
-              <Button
-                size="sm"
-                variant={role === "admin" ? "amber" : "primary"}
-                loading={bulkBusy}
-                icon={<Check size={13} />}
-                onClick={confirmBulk}
-              >
-                {role === "admin" ? "Mark as needing cover" : "Claim selected"}
-              </Button>
+              {role === "admin" ? (
+                <>
+                  {vacantCells.length > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      icon={<X size={13} />}
+                      onClick={() => setPending("vacate")}
+                    >
+                      Make {vacantCells.length} vacant
+                    </Button>
+                  ) : null}
+                  {emptyCells.length > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="amber"
+                      icon={<Plus size={13} />}
+                      onClick={() => setPending("create")}
+                    >
+                      Add {emptyCells.length}{" "}
+                      {emptyCells.length === 1 ? "shift" : "shifts"}
+                    </Button>
+                  ) : null}
+                  {vacantCells.length === 0 && emptyCells.length === 0 ? (
+                    <span className="text-[11px] font-semibold text-white/70">
+                      Already vacant
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Check size={13} />}
+                  onClick={() => setPending("claim")}
+                >
+                  Claim {claimCells.length}{" "}
+                  {claimCells.length === 1 ? "shift" : "shifts"}
+                </Button>
+              )}
             </div>
           </div>
         </div>
       ) : null}
       <div
+        ref={containerRef}
         className="rounded-2xl shadow-sm"
         style={{
           background: tokens.surface,
@@ -493,20 +798,40 @@ export function RosterGrid({
           <div className="text-sm font-bold text-white">Month board</div>
           <div className="text-[11px] text-white/70">
             {role === "admin"
-              ? "Tap a cell to edit. Drag across cells to mark cover in bulk."
-              : "Tap one open shift at a time to claim it."}
+              ? selectMode
+                ? "Tap shifts to select them — one per day. Then make them vacant or add shifts in one go."
+                : "Tap a shift to edit it. Use Select shifts to make several vacant at once."
+              : selectMode
+                ? "Tap open shifts to select them — one per day — then claim them together."
+                : staffMustHold
+                  ? "Press and hold an open shift to claim it. Use Select to pick several at once."
+                  : "Tap an open shift to claim it. Use Select to pick several at once."}
           </div>
         </div>
-        {role === "admin" ? (
+        <div className="flex flex-wrap items-center gap-2">
           <Button
-            variant="amber"
             size="sm"
-            icon={<Plus size={13} />}
-            onClick={onAddUnit}
+            variant={selectMode ? "amber" : "secondary"}
+            icon={selectMode ? <X size={13} /> : <ListChecks size={13} />}
+            onClick={toggleSelectMode}
           >
-            Add unit
+            {selectMode
+              ? "Done selecting"
+              : role === "admin"
+                ? "Select shifts"
+                : "Select"}
           </Button>
-        ) : null}
+          {role === "admin" ? (
+            <Button
+              variant="amber"
+              size="sm"
+              icon={<Plus size={13} />}
+              onClick={onAddUnit}
+            >
+              Add unit
+            </Button>
+          ) : null}
+        </div>
       </div>
 
       <div
@@ -530,8 +855,8 @@ export function RosterGrid({
           }}
         >
           <colgroup>
-            <col style={{ width: 86 }} />
-            {units.map((unit) => <col key={unit.id} style={{ width: 122 }} />)}
+            <col style={{ width: dateColWidth }} />
+            {units.map((unit) => <col key={unit.id} style={{ width: unitColWidth }} />)}
           </colgroup>
           {headerRow}
         </table>
@@ -554,8 +879,8 @@ export function RosterGrid({
           }}
         >
           <colgroup>
-            <col style={{ width: 86 }} />
-            {units.map((unit) => <col key={unit.id} style={{ width: 122 }} />)}
+            <col style={{ width: dateColWidth }} />
+            {units.map((unit) => <col key={unit.id} style={{ width: unitColWidth }} />)}
           </colgroup>
           <tbody>
             {dates.map((date) => {
@@ -569,11 +894,13 @@ export function RosterGrid({
                       left: 0,
                       zIndex: 2,
                       background: weekend ? "#F1F2F8" : tokens.surface,
-                      padding: "5px 10px",
-                      fontSize: 11,
+                      padding: compact ? "5px 4px" : "5px 10px",
+                      fontSize: compact ? 10 : 11,
                       fontWeight: 700,
                       color: tokens.ink,
                       whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
                       borderTop: `1px solid ${tokens.border}`,
                     }}
                   >
@@ -583,6 +910,7 @@ export function RosterGrid({
                     const cell = cellFor(unit, date);
                     const key = `${unit.id}|${date}`;
                     const isSelected = selected.has(key);
+                    const isHolding = holdingKey === key;
                     const view = visual(cell);
                     return (
                       <td
@@ -597,32 +925,81 @@ export function RosterGrid({
                           role="button"
                           tabIndex={0}
                           onPointerDown={(event) => start(event, cell)}
+                          onPointerMove={move}
+                          onPointerLeave={cancelHold}
                           onPointerEnter={() => enter(cell)}
+                          onContextMenu={(event) => {
+                            // Long press must not raise the browser menu.
+                            if (staffMustHold && !selectMode)
+                              event.preventDefault();
+                          }}
                           onKeyDown={(event) => {
                             if (event.key === "Enter" || event.key === " ") {
                               event.preventDefault();
-                              if (eligible(cell)) onCellClick(unit, date, cell.slot);
+                              if (selectMode) {
+                                if (selectable(cell)) toggleSelected(key);
+                              } else if (openable(cell)) {
+                                onCellClick(unit, date, cell.slot);
+                              }
                             }
                           }}
                           title={
-                            cell.slot?.claimants?.length
-                              ? cell.slot.claimants.map((item) => item.fullName).join(", ")
-                              : undefined
+                            isHolding
+                              ? "Keep holding to open this shift"
+                              : selectMode && !isSelected && !selectable(cell)
+                                ? rowTaken(cell.date)
+                                  ? "One shift per day: you already picked a shift on this day"
+                                  : "This shift cannot be selected"
+                                : role === "staff" &&
+                                    cell.slot?.myAssignmentId &&
+                                    !selectMode
+                                  ? staffMustHold
+                                    ? "Your shift — press and hold to open it"
+                                    : "Your shift — click to open it"
+                                  : cell.slot?.claimants?.length
+                                    ? cell.slot.claimants
+                                        .map((item) => item.fullName)
+                                        .join(", ")
+                                    : staffMustHold && !selectMode
+                                      ? "Press and hold to open"
+                                      : undefined
                           }
                           className="relative flex h-12 select-none items-center justify-center rounded-lg px-1.5 text-center text-[10px] font-bold leading-tight"
                           style={{
+                            transform: isHolding ? "scale(0.96)" : undefined,
+                            boxShadow: isHolding
+                              ? `0 0 0 2px ${tokens.primary}`
+                              : undefined,
                             background: view.bg,
                             border: `${isSelected ? 2 : 1}px solid ${isSelected ? tokens.selectRing : view.border}`,
                             color: view.color,
-                            cursor: view.cursor,
+                            opacity:
+                              selectMode && !isSelected && !selectable(cell)
+                                ? 0.45
+                                : 1,
+                            cursor: selectMode
+                              ? selectable(cell)
+                                ? "pointer"
+                                : "not-allowed"
+                              : view.cursor,
                             touchAction: "manipulation",
+                            // Stop iOS long-press text selection / callout.
+                            WebkitUserSelect: "none",
+                            WebkitTouchCallout: "none",
                           }}
                         >
                           {view.icon ? (
                             <span className="absolute left-1 top-1">{view.icon}</span>
                           ) : null}
+                          {isHolding ? (
+                            <span
+                              aria-hidden
+                              className="hold-fill absolute bottom-1 left-1.5 right-1.5 h-1 rounded-full"
+                              style={{ background: tokens.primary }}
+                            />
+                          ) : null}
                           <span className="line-clamp-2">{view.label}</span>
-                          {role === "admin" && cell.slot ? (
+                          {role === "admin" && cell.slot && !selectMode ? (
                             <>
                               {cell.slot.taken === 0 ? (
                                 <button
@@ -688,8 +1065,83 @@ export function RosterGrid({
           <Zap size={11} color={tokens.amberInk} fill={tokens.amber} /> Targeted
         </span>
       </div>
-
       </div>
+
+      <Modal
+        open={pending !== null}
+        onClose={() => setPending(null)}
+        title={
+          pending === "vacate"
+            ? "Make shifts vacant?"
+            : pending === "create"
+              ? "Add shifts?"
+              : "Claim shifts?"
+        }
+        subtitle={
+          pending === "vacate"
+            ? `${vacantCells.length} ${vacantCells.length === 1 ? "shift" : "shifts"} · ${releasedSeats} ${releasedSeats === 1 ? "claim" : "claims"}`
+            : pending === "create"
+              ? `${emptyCells.length} ${emptyCells.length === 1 ? "shift" : "shifts"}`
+              : `${claimCells.length} ${claimCells.length === 1 ? "shift" : "shifts"}`
+        }
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setPending(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant={pending === "vacate" ? "danger" : "primary"}
+              loading={bulkBusy}
+              onClick={() => void confirmPending()}
+            >
+              {pending === "vacate"
+                ? "Make vacant"
+                : pending === "create"
+                  ? "Add shifts"
+                  : "Claim shifts"}
+            </Button>
+          </>
+        }
+      >
+        {pending === "vacate" ? (
+          <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
+            <p>
+              This releases {releasedSeats}{" "}
+              {releasedSeats === 1 ? "active claim" : "active claims"} across{" "}
+              {vacantCells.length}{" "}
+              {vacantCells.length === 1 ? "shift" : "shifts"}.
+            </p>
+            <p>
+              Each affected person is notified in the app and by email. The
+              shifts reopen for claims immediately.
+            </p>
+          </div>
+        ) : pending === "create" ? (
+          <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
+            <p>
+              This adds {emptyCells.length}{" "}
+              {emptyCells.length === 1 ? "shift" : "shifts"} to the selected
+              empty cells.
+            </p>
+            <p>Each shift uses its unit&apos;s default start time, duration and pay.</p>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
+            <p>
+              You are about to claim {claimCells.length}{" "}
+              {claimCells.length === 1 ? "shift" : "shifts"} in one go.
+            </p>
+            <p>
+              Each claim reserves a seat. You can cancel from{" "}
+              <strong>Your shifts</strong> before the cut-off.
+            </p>
+            <p>
+              All selected shifts are claimed together. If one is no longer
+              available, none are claimed.
+            </p>
+          </div>
+        )}
+      </Modal>
     </>
   );
 }
