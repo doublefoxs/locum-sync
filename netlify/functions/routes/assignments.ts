@@ -7,6 +7,9 @@ import {
 } from "../lib/permissions.js";
 import { audit } from "../lib/audit.js";
 import { notify } from "../lib/notifications.js";
+import { emailSlotDropped, emailShiftCancelled } from "../lib/email.js";
+import { displayDateTime } from "../lib/time.js";
+import { releaseWindow, RELEASE_NOTICE_HOURS } from "../../../src/lib/release.js";
 
 type AssignmentRow = {
   id: string;
@@ -21,14 +24,16 @@ type AssignmentRow = {
   start_at: string;
   slot_version: number;
   staff_name: string;
+  staff_email: string | null;
+  timezone: string;
 };
 
 async function loadAssignment(assignmentId: string): Promise<AssignmentRow> {
   const row = await one<AssignmentRow>(
     `select a.id, a.slot_id, a.staff_id, a.status, a.slot_version_confirmed,
             s.roster_id, r.name as roster_name, u.name as unit_name,
-            h.id as hospital_id, s.start_at, s.version as slot_version,
-            st.full_name as staff_name
+            h.id as hospital_id, h.timezone, s.start_at, s.version as slot_version,
+            st.full_name as staff_name, st.email as staff_email
      from assignments a
      join slots s on s.id = a.slot_id
      join rosters r on r.id = s.roster_id
@@ -151,11 +156,13 @@ export async function cancelAssignment(
   if (!["booked", "pending_reconfirmation"].includes(assignment.status)) {
     throw new HttpError(409, "This shift cannot be cancelled.", "INVALID_STATE");
   }
-  if (new Date(assignment.start_at).getTime() - Date.now() <= 24 * 60 * 60 * 1000) {
+  // Staff may release their own shift only strictly more than 48 hours before
+  // it starts. Inside that window only a roster admin may change it.
+  if (!releaseWindow(assignment.start_at).allowed) {
     throw new HttpError(
       400,
-      "Shifts can only be cancelled more than 24 hours before they start.",
-      "CANCEL_WINDOW_CLOSED",
+      `This shift starts within ${RELEASE_NOTICE_HOURS} hours, so only a roster admin can release it. Please speak with your roster admin.`,
+      "NOTICE_TOO_SHORT",
     );
   }
 
@@ -166,12 +173,23 @@ export async function cancelAssignment(
     [assignmentId, staff.id],
   );
 
-  const admins = await many<{ staff_id: string }>(
-    `select staff_id from roster_access
-     where roster_id = $1 and role_on_roster = 'roster_admin' and status = 'active'`,
+  // Tell the roster admins in the app and by email — this seat now needs cover.
+  const adminContacts = await many<{
+    staff_id: string;
+    full_name: string;
+    email: string | null;
+  }>(
+    `select ra.staff_id, st.full_name, st.email
+     from roster_access ra
+     join staff st on st.id = ra.staff_id
+     where ra.roster_id = $1
+       and ra.role_on_roster = 'roster_admin'
+       and ra.status = 'active'`,
     [assignment.roster_id],
   );
-  for (const admin of admins) {
+
+  const whenLabel = displayDateTime(assignment.start_at, assignment.timezone);
+  for (const admin of adminContacts) {
     await notify(admin.staff_id, "slot_released", {
       slotId: assignment.slot_id,
       assignmentId,
@@ -180,7 +198,23 @@ export async function cancelAssignment(
       staffName: staff.full_name,
       reason: "staff_cancelled",
     });
+    await emailSlotDropped({
+      to: admin.email,
+      staffName: staff.full_name,
+      unitName: assignment.unit_name,
+      rosterName: assignment.roster_name,
+      whenLabel,
+    });
   }
+
+  await emailShiftCancelled({
+    to: staff.email,
+    staffName: staff.full_name,
+    unitName: assignment.unit_name,
+    rosterName: assignment.roster_name,
+    whenLabel,
+    reason: "staff_cancelled",
+  });
 
   await audit({
     hospitalId: assignment.hospital_id,
@@ -224,6 +258,15 @@ export async function releaseAssignment(
     unitName: assignment.unit_name,
     rosterName: assignment.roster_name,
     releasedByName: staff.full_name,
+  });
+
+  await emailShiftCancelled({
+    to: assignment.staff_email,
+    staffName: assignment.staff_name,
+    unitName: assignment.unit_name,
+    rosterName: assignment.roster_name,
+    whenLabel: displayDateTime(assignment.start_at, assignment.timezone),
+    reason: "released",
   });
 
   await audit({

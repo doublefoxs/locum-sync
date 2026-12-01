@@ -10,7 +10,8 @@ import {
 import { isLaunchRoster } from "../lib/env.js";
 import { audit } from "../lib/audit.js";
 import { notify } from "../lib/notifications.js";
-import { zonedStart, endAt } from "../lib/time.js";
+import { emailShiftCancelled } from "../lib/email.js";
+import { zonedStart, endAt, displayDateTime } from "../lib/time.js";
 
 const uuid = z.string().regex(/^[0-9a-f-]{36}$/i, "Invalid id");
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
@@ -719,13 +720,6 @@ export async function bulkClaim(req: Request): Promise<Response> {
   const user = await requireAuth(req);
   const staff = await resolveStaff(user);
   const body = parseBody(bulkClaimSchema, await readJson(req));
-  if (body.slotIds.length > 1) {
-    throw new HttpError(
-      400,
-      "Claim one shift at a time.",
-      "CLAIM_ONE_AT_A_TIME",
-    );
-  }
   const uniqueIds = [...new Set(body.slotIds)];
 
   try {
@@ -744,4 +738,157 @@ export async function bulkClaim(req: Request): Promise<Response> {
       err instanceof HttpError ? err.code : "BULK_CLAIM_FAILED",
     );
   }
+}
+
+const bulkVacateSchema = z.object({
+  slotIds: z.array(uuid).min(1).max(100),
+});
+
+type VacatedClaimant = {
+  staffId: string;
+  fullName: string;
+  email: string | null;
+};
+
+type VacatedSlot = {
+  slotId: string;
+  unitName: string;
+  rosterName: string;
+  startAt: string;
+  timezone: string;
+  claimants: VacatedClaimant[];
+};
+
+export async function bulkVacateSlots(req: Request): Promise<Response> {
+  const user = await requireAuth(req);
+  const staff = await resolveStaff(user);
+  const body = parseBody(bulkVacateSchema, await readJson(req));
+  const uniqueIds = [...new Set(body.slotIds)];
+
+  const outcome = await tx(async (client) => {
+    const vacated: VacatedSlot[] = [];
+    let released = 0;
+
+    for (const slotId of uniqueIds) {
+      const slotResult = await client.query(
+        `select s.id, s.roster_id, s.start_at, s.cancelled_at,
+                r.name as roster_name, h.id as hospital_id, h.timezone,
+                u.name as unit_name
+         from slots s
+         join rosters r on r.id = s.roster_id
+         join units u on u.id = s.unit_id
+         join hospitals h on h.id = r.hospital_id
+         where s.id = $1`,
+        [slotId],
+      );
+      const slot = slotResult.rows[0] as
+        | {
+            id: string;
+            roster_id: string;
+            start_at: string;
+            cancelled_at: string | null;
+            roster_name: string;
+            hospital_id: string;
+            timezone: string;
+            unit_name: string;
+          }
+        | undefined;
+
+      // Skip slots that no longer exist or were already cancelled.
+      if (!slot || slot.cancelled_at) continue;
+
+      await requireRosterAdmin(staff.id, slot.roster_id);
+
+      const claims = await client.query(
+        `select a.staff_id, st.full_name, st.email
+         from assignments a
+         join staff st on st.id = a.staff_id
+         where a.slot_id = $1
+           and a.status in ('booked','pending_reconfirmation')`,
+        [slotId],
+      );
+
+      // Nothing to release: the slot is already open.
+      if (claims.rows.length === 0) continue;
+
+      await client.query(
+        `update assignments
+         set status = 'released', released_at = now(), released_by = $2
+         where slot_id = $1
+           and status in ('booked','pending_reconfirmation')`,
+        [slotId, staff.id],
+      );
+
+      const claimants: VacatedClaimant[] = claims.rows.map((row) => ({
+        staffId: String(row.staff_id),
+        fullName: String(row.full_name),
+        email: (row.email as string | null) ?? null,
+      }));
+
+      for (const claimant of claimants) {
+        await notify(
+          claimant.staffId,
+          "slot_released",
+          {
+            slotId,
+            unitName: slot.unit_name,
+            rosterName: slot.roster_name,
+            releasedByName: staff.full_name,
+            reason: "admin_vacated",
+            startAt: slot.start_at,
+          },
+          client,
+        );
+      }
+
+      await audit(
+        {
+          hospitalId: slot.hospital_id,
+          actorStaffId: staff.id,
+          action: "slot.vacate",
+          entity: "slot",
+          entityId: slotId,
+          details: {
+            rosterId: slot.roster_id,
+            unitName: slot.unit_name,
+            releasedStaffIds: claimants.map((claimant) => claimant.staffId),
+          },
+        },
+        client,
+      );
+
+      released += claimants.length;
+      vacated.push({
+        slotId,
+        unitName: slot.unit_name,
+        rosterName: slot.roster_name,
+        startAt: slot.start_at,
+        timezone: slot.timezone,
+        claimants,
+      });
+    }
+
+    return { released, vacated };
+  });
+
+  // Email after the transaction commits so a delivery problem cannot roll back
+  // the vacancy itself.
+  for (const slot of outcome.vacated) {
+    for (const claimant of slot.claimants) {
+      await emailShiftCancelled({
+        to: claimant.email,
+        staffName: claimant.fullName,
+        unitName: slot.unitName,
+        rosterName: slot.rosterName,
+        whenLabel: displayDateTime(slot.startAt, slot.timezone),
+        reason: "admin_vacated",
+      });
+    }
+  }
+
+  return json({
+    ok: true,
+    released: outcome.released,
+    vacated: outcome.vacated.map((slot) => slot.slotId),
+  });
 }

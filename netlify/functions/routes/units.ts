@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { one, tx } from "../lib/db.js";
+import { many, one, tx } from "../lib/db.js";
 import { requireAuth } from "../lib/auth.js";
 import { HttpError, json, parseBody, readJson } from "../lib/http.js";
 import {
@@ -10,6 +10,7 @@ import {
 import { audit } from "../lib/audit.js";
 
 const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+const uuid = z.string().regex(/^[0-9a-f-]{36}$/i, "Invalid id");
 
 const unitSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -21,6 +22,10 @@ const unitSchema = z.object({
 });
 
 const unitPatchSchema = unitSchema.partial();
+
+const reorderSchema = z.object({
+  unitIds: z.array(uuid).min(1).max(200),
+});
 
 export async function createUnit(
   req: Request,
@@ -58,6 +63,59 @@ export async function createUnit(
   });
 
   return json({ unit: created }, { status: 201 });
+}
+
+export async function reorderUnits(
+  req: Request,
+  rosterId: string,
+): Promise<Response> {
+  const user = await requireAuth(req);
+  const staff = await resolveStaff(user);
+  const { roster } = await requireRosterAdmin(staff.id, rosterId);
+  const body = parseBody(reorderSchema, await readJson(req));
+
+  // De-duplicate while keeping the requested order.
+  const ordered = [...new Set(body.unitIds)];
+
+  const active = await many<{ id: string }>(
+    `select id from units where roster_id = $1 and archived_at is null`,
+    [rosterId],
+  );
+  const activeIds = new Set(active.map((unit) => unit.id));
+
+  if (
+    ordered.length !== activeIds.size ||
+    ordered.some((id) => !activeIds.has(id))
+  ) {
+    throw new HttpError(
+      400,
+      "Send every unit on this roster exactly once.",
+      "UNIT_ORDER_MISMATCH",
+    );
+  }
+
+  await tx(async (client) => {
+    for (let index = 0; index < ordered.length; index += 1) {
+      await client.query(
+        `update units set position = $2 where id = $1 and roster_id = $3`,
+        [ordered[index], index, rosterId],
+      );
+    }
+
+    await audit(
+      {
+        hospitalId: roster.hospital_id,
+        actorStaffId: staff.id,
+        action: "unit.reorder",
+        entity: "roster",
+        entityId: rosterId,
+        details: { unitIds: ordered },
+      },
+      client,
+    );
+  });
+
+  return json({ ok: true, unitIds: ordered });
 }
 
 async function loadUnit(unitId: string) {

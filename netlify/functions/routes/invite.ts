@@ -6,6 +6,7 @@ import { getAccess, resolveStaff } from "../lib/permissions.js";
 import { isLaunchRoster, launchRosterSlugs } from "../lib/env.js";
 import { applyProfileUpdate, profileSchema } from "../lib/profile.js";
 import { notify } from "../lib/notifications.js";
+import { emailAccessRequested } from "../lib/email.js";
 import { audit } from "../lib/audit.js";
 
 type HospitalRow = {
@@ -204,9 +205,11 @@ export async function joinInvite(
   }
 
   if (status === "pending") {
-    const admins = await many<{ staff_id: string }>(
-      `select staff_id from roster_access
-       where roster_id = $1 and role_on_roster = 'roster_admin' and status = 'active'`,
+    const admins = await many<{ staff_id: string; email: string | null }>(
+      `select ra.staff_id, st.email
+       from roster_access ra
+       join staff st on st.id = ra.staff_id
+       where ra.roster_id = $1 and ra.role_on_roster = 'roster_admin' and ra.status = 'active'`,
       [roster.id],
     );
     for (const admin of admins) {
@@ -216,6 +219,11 @@ export async function joinInvite(
         rosterName: roster.name,
         staffId: staff.id,
         staffName: updated.full_name,
+      });
+      await emailAccessRequested({
+        to: admin.email,
+        staffName: updated.full_name,
+        rosterName: roster.name,
       });
     }
   }

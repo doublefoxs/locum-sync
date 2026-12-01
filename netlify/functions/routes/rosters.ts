@@ -16,6 +16,7 @@ import { loadBoard } from "../lib/board.js";
 import { profileCompleteness } from "../lib/profile.js";
 import { audit } from "../lib/audit.js";
 import { notify } from "../lib/notifications.js";
+import { emailAccessGranted } from "../lib/email.js";
 import { launchRosterSlugs } from "../lib/env.js";
 import { monthBounds } from "../lib/time.js";
 
@@ -287,8 +288,9 @@ export async function updateAccess(
     status: string;
     role_on_roster: string;
     full_name: string;
+    email: string | null;
   }>(
-    `select ra.id, ra.status, ra.role_on_roster, st.full_name
+    `select ra.id, ra.status, ra.role_on_roster, st.full_name, st.email
      from roster_access ra
      join staff st on st.id = ra.staff_id
      where ra.roster_id = $1 and ra.staff_id = $2`,
@@ -367,6 +369,14 @@ export async function updateAccess(
     rosterName: roster.name,
     actorName: actor.full_name,
   });
+
+  if (body.action === "approve" || body.action === "reactivate") {
+    await emailAccessGranted({
+      to: target.email,
+      staffName: target.full_name,
+      rosterName: roster.name,
+    });
+  }
 
   await audit({
     hospitalId: roster.hospital_id,

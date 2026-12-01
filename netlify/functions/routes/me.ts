@@ -8,6 +8,7 @@ import {
   type Staff,
 } from "../lib/permissions.js";
 import { launchRosterSlugs } from "../lib/env.js";
+import { releaseWindow } from "../../../src/lib/release.js";
 import { unreadNotificationCount } from "../lib/notifications.js";
 import {
   applyProfileUpdate,
@@ -209,14 +210,11 @@ export async function getMyShifts(req: Request): Promise<Response> {
     const cancellableStatus = ["booked", "pending_reconfirmation"].includes(
       shift.status,
     );
-    const withinCancelWindow =
-      new Date(shift.start_at).getTime() - Date.now() <= 24 * 60 * 60 * 1000;
+    const window = releaseWindow(shift.start_at);
     return {
-      canCancel: cancellableStatus && !withinCancelWindow,
+      canCancel: cancellableStatus && window.allowed,
       cancelBlockedReason:
-        cancellableStatus && withinCancelWindow
-          ? "Cancellation closes 24 hours before the shift."
-          : null,
+        cancellableStatus && !window.allowed ? window.reason : null,
     };
   };
 
