@@ -18,6 +18,21 @@ Create `.env` and set:
 - `BOOTSTRAP_SUPER_ADMIN_EMAIL` — email that becomes the first super admin after sign-up.
 - `LAUNCH_ROSTER_SLUGS` — comma-separated enabled rosters; keep all nine Phase 4 slugs listed above.
 - `DESK_TOKEN_SECRET` — secret used to sign front-desk session tokens (also set this in Netlify for production).
+- `RESEND_API_KEY` — optional. Resend API key used to send transactional email.
+- `EMAIL_FROM` — optional. Verified sender, for example `Locum Sync <notifications@yourdomain.com>`.
+- `APP_URL` — optional. Public site URL used in email links; defaults to `https://locum-booking.netlify.app`.
+
+### Email notifications
+
+Email is best-effort and never blocks the action that triggered it. If `RESEND_API_KEY` or `EMAIL_FROM` is missing, Locum Sync logs the skipped message and continues; in-app notifications still work.
+
+When both are set, these events send email:
+
+- A new access request emails the roster admins.
+- Approving or reactivating access emails the staff member.
+- Cancelling a shift or making a claim vacant emails the affected staff member.
+
+Resend requires `EMAIL_FROM` to use a domain verified in that Resend account. For a local demo you can leave both variables unset.
 
 ## 3. Local development
 
