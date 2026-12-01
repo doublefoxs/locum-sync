@@ -97,6 +97,30 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+/* Press-and-hold progress shown while a doctor holds a shift cell open.
+   Keep the duration in sync with HOLD_MS in RosterGrid.tsx. */
+@keyframes hold-fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.hold-fill {
+  transform: scaleX(0);
+  transform-origin: left;
+  animation: hold-fill 450ms linear forwards;
+}
+
+/* Netlify injects its free-plan badge with a very high z-index at bottom-right.
+   Scale it right down so it stays out of the way on every screen. */
+#nl-badge-frame {
+  transform: scale(0.4) !important;
+  transform-origin: bottom right !important;
+}
+
 @media (max-width: 700px) {
   .finance-table-view {
     display: none;
@@ -106,13 +130,12 @@ button {
     display: block;
   }
 
-  /* Netlify injects its free-plan badge with a very high z-index at bottom-right.
-     On phones that covers the primary action in bottom sheets (e.g. Confirm claim),
-     so park it bottom-left and shrink it slightly. */
+  /* On phones, also park the badge bottom-left so it does not cover the
+     primary action in bottom sheets (e.g. Confirm claim). */
   #nl-badge-frame {
     left: 6px !important;
     right: auto !important;
-    transform: scale(0.75) !important;
+    transform: scale(0.4) !important;
     transform-origin: bottom left !important;
   }
 }
