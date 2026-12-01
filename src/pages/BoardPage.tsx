@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { addMonths, format } from "date-fns";
 import { ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import { ClaimModal } from "../components/ClaimModal";
+import { MyShiftModal } from "../components/MyShiftModal";
 import { RosterGrid } from "../components/RosterGrid";
 import { SlotEditorModal } from "../components/SlotEditorModal";
 import { UnitEditorModal } from "../components/UnitEditorModal";
@@ -46,6 +47,8 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
   } | null>(null);
   const [claim, setClaim] = useState<{ slot: BoardSlot; unit: BoardUnit } | null>(null);
   const [claimError, setClaimError] = useState("");
+  const [myShift, setMyShift] = useState<{ slot: BoardSlot; unit: BoardUnit } | null>(null);
+  const [myShiftError, setMyShiftError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<BoardUnit | null>(null);
 
   useEffect(() => {
@@ -131,7 +134,10 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
     setMonth(format(addMonths(new Date(`${month}-01T12:00:00`), delta), "yyyy-MM"));
   };
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (
+    action: () => Promise<void>,
+    options?: { rethrow?: boolean },
+  ) => {
     setBusy(true);
     setError("");
     try {
@@ -140,6 +146,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
       await refresh();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not complete that action.");
+      if (options?.rethrow) throw err;
     } finally {
       setBusy(false);
     }
@@ -163,22 +170,91 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
     })();
   };
 
-  const bulkMark = async (cells: { unitId: string; date: string }[]) => {
-    if (!rosterId) return;
-    await run(async () => {
-      const grouped = new Map<string, string[]>();
-      for (const cell of cells) {
-        const dates = grouped.get(cell.unitId) ?? [];
-        dates.push(cell.date);
-        grouped.set(cell.unitId, dates);
-      }
-      for (const [unitId, dates] of grouped) {
-        await api("/slots/bulk", {
+  // Doctor releasing their own shift. The API enforces the 48-hour notice
+  // window; anything inside it comes back as NOTICE_TOO_SHORT with the
+  // "speak with your roster admin" message.
+  const releaseShift = () => {
+    if (!myShift?.slot.myAssignmentId) return;
+    setMyShiftError("");
+    setBusy(true);
+    void (async () => {
+      try {
+        await api(`/assignments/${myShift.slot.myAssignmentId}/cancel`, {
           method: "POST",
-          body: { rosterId, unitId, dates },
         });
+        setMyShift(null);
+        await load();
+        await refresh();
+      } catch (err) {
+        setMyShiftError(
+          err instanceof ApiError
+            ? err.message
+            : "Could not release this shift.",
+        );
+      } finally {
+        setBusy(false);
       }
-    });
+    })();
+  };
+
+  const bulkMark = async (cells: { unitId: string; date: string }[]) => {
+    if (!rosterId || cells.length === 0) return;
+    await run(
+      async () => {
+        const grouped = new Map<string, string[]>();
+        for (const cell of cells) {
+          const dates = grouped.get(cell.unitId) ?? [];
+          dates.push(cell.date);
+          grouped.set(cell.unitId, dates);
+        }
+        for (const [unitId, dates] of grouped) {
+          await api("/slots/bulk", {
+            method: "POST",
+            body: { rosterId, unitId, dates },
+          });
+        }
+      },
+      { rethrow: true },
+    );
+  };
+
+  const bulkVacate = async (slotIds: string[]) => {
+    if (slotIds.length === 0) return;
+    await run(
+      async () => {
+        await api("/slots/vacate", {
+          method: "POST",
+          body: { slotIds },
+        });
+      },
+      { rethrow: true },
+    );
+  };
+
+  const bulkClaim = async (slotIds: string[]) => {
+    if (slotIds.length === 0) return;
+    await run(
+      async () => {
+        await api("/claims/bulk", {
+          method: "POST",
+          body: { slotIds },
+        });
+      },
+      { rethrow: true },
+    );
+  };
+
+  const reorderUnits = async (unitIds: string[]) => {
+    if (!rosterId || unitIds.length === 0) return;
+    await run(
+      async () => {
+        await api(`/rosters/${rosterId}/units/reorder`, {
+          method: "POST",
+          body: { unitIds },
+        });
+      },
+      { rethrow: true },
+    );
   };
 
   const addSeat = (slot: BoardSlot) => {
@@ -251,7 +327,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           <p className="text-xs" style={{ color: tokens.muted }}>
             {mode === "admin"
               ? "Build the board, share targeted shifts and manage staff access."
-              : "Tap one open shift at a time to claim it."}
+              : "Tap an open shift to claim it, or select several and claim them together."}
           </p>
         </div>
         <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
@@ -314,6 +390,10 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           onCellClick={(unit, date, slot) => {
             if (mode === "admin") {
               setEditor({ mode: slot ? "edit" : "create", unit, date, slot });
+            } else if (slot?.myAssignmentId) {
+              // Their own shift: open it to inspect or release it.
+              setMyShiftError("");
+              setMyShift({ slot, unit });
             } else if (slot) {
               setClaimError("");
               setClaim({ slot, unit });
@@ -324,6 +404,9 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           onEditUnit={mode === "admin" ? (unit) => setUnitEditor({ mode: "edit", unit }) : undefined}
           onRemoveUnit={mode === "admin" ? setDeleteTarget : undefined}
           onBulkMark={mode === "admin" ? bulkMark : undefined}
+          onBulkVacate={mode === "admin" ? bulkVacate : undefined}
+          onBulkClaim={mode === "staff" ? bulkClaim : undefined}
+          onReorderUnits={mode === "admin" ? reorderUnits : undefined}
           onAddUnit={mode === "admin" ? () => setUnitEditor({ mode: "create", unit: null }) : undefined}
         />
       ) : null}
@@ -338,6 +421,20 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           error={claimError}
           onConfirm={confirmClaim}
           onClose={() => setClaim(null)}
+        />
+      ) : null}
+
+      {myShift && board ? (
+        <MyShiftModal
+          slot={myShift.slot}
+          unit={myShift.unit}
+          rosterName={board.roster.name}
+          myStaffId={board.me.staffId}
+          timezone={board.roster.timezone}
+          busy={busy}
+          error={myShiftError}
+          onRelease={releaseShift}
+          onClose={() => setMyShift(null)}
         />
       ) : null}
 

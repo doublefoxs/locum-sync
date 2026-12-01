@@ -152,7 +152,10 @@ export function ShiftsPage() {
               ) : null}
 
               {shift.cancelBlockedReason ? (
-                <div className="mt-3 text-[11px]" style={{ color: tokens.muted }}>
+                <div
+                  className="mt-3 rounded-xl px-3 py-2.5 text-xs"
+                  style={{ background: tokens.amberTint, color: tokens.amberInk }}
+                >
                   {shift.cancelBlockedReason}
                 </div>
               ) : null}
@@ -185,12 +188,16 @@ export function ShiftsPage() {
                       variant="danger"
                       disabled={busyId === shift.id}
                       onClick={() => {
-                        if (window.confirm("Cancel this shift? This cannot be undone.")) {
+                        if (
+                          window.confirm(
+                            "Release this shift? Your roster admins will be notified so they can find cover. This cannot be undone.",
+                          )
+                        ) {
                           void act(shift, "cancel");
                         }
                       }}
                     >
-                      Cancel shift
+                      Release shift
                     </Button>
                   ) : null}
                 </div>
