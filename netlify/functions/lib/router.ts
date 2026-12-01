@@ -18,11 +18,13 @@ import {
 import {
   createUnit,
   deleteUnit,
+  reorderUnits,
   updateUnit,
 } from "../routes/units.js";
 import {
   bulkClaim,
   bulkCreateSlots,
+  bulkVacateSlots,
   claimSlot,
   createSlot,
   deleteSlot,
@@ -127,12 +129,16 @@ add("POST", "/rosters/:id/invite/regenerate", (req, ctx) =>
 add("POST", "/rosters/:id/units", (req, ctx) =>
   createUnit(req, ctx.params.id),
 );
+add("POST", "/rosters/:id/units/reorder", (req, ctx) =>
+  reorderUnits(req, ctx.params.id),
+);
 
 add("PATCH", "/units/:id", (req, ctx) => updateUnit(req, ctx.params.id));
 add("DELETE", "/units/:id", (req, ctx) => deleteUnit(req, ctx.params.id));
 
 add("POST", "/slots", createSlot);
 add("POST", "/slots/bulk", bulkCreateSlots);
+add("POST", "/slots/vacate", bulkVacateSlots);
 add("PATCH", "/slots/:id", (req, ctx) => updateSlot(req, ctx.params.id));
 add("DELETE", "/slots/:id", (req, ctx) => deleteSlot(req, ctx.params.id));
 add("POST", "/slots/:id/seats", (req, ctx) =>

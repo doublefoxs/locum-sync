@@ -39,3 +39,16 @@ export function launchRosterSlugs(): string[] {
 export function isLaunchRoster(slug: string): boolean {
   return launchRosterSlugs().includes(slug);
 }
+
+export function appBaseUrl(): string {
+  const raw = (process.env.APP_URL ?? "https://locum-booking.netlify.app").trim();
+  return raw.replace(/\/+$/, "");
+}
+
+export function resendApiKey(): string {
+  return (process.env.RESEND_API_KEY ?? "").trim();
+}
+
+export function emailFrom(): string {
+  return (process.env.EMAIL_FROM ?? "").trim();
+}
