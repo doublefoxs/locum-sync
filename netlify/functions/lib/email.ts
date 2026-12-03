@@ -30,7 +30,7 @@ function layout(heading: string, lines: string[], action?: { label: string; path
     .join("");
 
   const button = action
-    ? `<p style="margin:22px 0 0"><a href="${appBaseUrl()}${action.path}" style="display:inline-block;border-radius:12px;background:#2E3A8C;color:#ffffff;font-weight:700;font-size:14px;padding:12px 18px;text-decoration:none">${escapeHtml(action.label)}</a></p>`
+    ? `<p style="margin:22px 0 0"><a href="${action.path.startsWith("http") ? action.path : `${appBaseUrl()}${action.path}`}" style="display:inline-block;border-radius:12px;background:#2E3A8C;color:#ffffff;font-weight:700;font-size:14px;padding:12px 18px;text-decoration:none">${escapeHtml(action.label)}</a></p>`
     : "";
 
   return `<!doctype html>
@@ -179,5 +179,29 @@ export async function emailSlotDropped(input: {
     subject: `Needs cover: ${input.unitName} on ${input.whenLabel} was released`,
     text: `${heading}\n\n${lines.join("\n\n")}\n\n${appBaseUrl()}/app`,
     html: layout(heading, lines, { label: "Open the board", path: "/app" }),
+  });
+}
+
+export async function emailDoctorInvite(input: {
+  to: string | null | undefined;
+  doctorName: string;
+  hospitalName: string;
+  rosterName: string;
+  shiftCount: number;
+  link: string;
+}): Promise<void> {
+  const heading = `Confirm your profile for ${input.rosterName}`;
+  const lines = [
+    `Hi ${input.doctorName}, ${input.hospitalName} recorded you on the ${input.rosterName} roster in Locum Sync.`,
+    input.shiftCount > 0
+      ? `There ${input.shiftCount === 1 ? "is" : "are"} ${input.shiftCount} shift${input.shiftCount === 1 ? "" : "s"} already on the sheet. Check the details, create your account and the shifts will be linked to your profile.`
+      : "Check the details and create your account to join the roster.",
+    "If anything looks wrong, correct it on the page before you confirm.",
+  ];
+  await sendEmail({
+    to: input.to,
+    subject: `Confirm your Locum Sync profile for ${input.rosterName}`,
+    text: `${heading}\n\n${lines.join("\n\n")}\n\n${input.link}`,
+    html: layout(heading, lines, { label: "Confirm my details", path: input.link }),
   });
 }

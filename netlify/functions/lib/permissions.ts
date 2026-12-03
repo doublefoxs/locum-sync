@@ -11,7 +11,14 @@ export type NyscStatus = "not_started" | "in_progress" | "completed";
 
 export type Staff = {
   id: string;
-  auth_user_id: string;
+  auth_user_id: string | null;
+  is_placeholder?: boolean;
+  invite_token?: string | null;
+  invite_roster_id?: string | null;
+  invite_sent_at?: string | null;
+  invite_accepted_at?: string | null;
+  invite_expires_at?: string | null;
+  merged_into_staff_id?: string | null;
   full_name: string;
   email: string | null;
   phone: string | null;

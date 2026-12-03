@@ -40,6 +40,12 @@ type ClaimantRow = {
   staff_id: string;
   status: string;
   full_name: string;
+  is_placeholder: boolean;
+  invite_pending: boolean;
+  email: string | null;
+  phone: string | null;
+  profession_code: string | null;
+  profession_other: string | null;
 };
 
 type TargetRow = {
@@ -63,7 +69,18 @@ export type BoardSlot = {
   myAssignmentId: string | null;
   myStatus: string | null;
   overlapsMine: boolean;
-  claimants?: { id: string; staffId: string; status: string; fullName: string }[];
+  claimants?: {
+    id: string;
+    staffId: string;
+    status: string;
+    fullName: string;
+    isPlaceholder?: boolean;
+    invitePending?: boolean;
+    email?: string | null;
+    phone?: string | null;
+    professionCode?: string | null;
+    professionOther?: string | null;
+  }[];
   targetStaffIds?: string[];
   targetNames?: string[];
 };
@@ -178,7 +195,10 @@ export async function loadBoard(input: {
   let targets: TargetRow[] = [];
   if (slotIds.length > 0) {
     claimants = await many<ClaimantRow>(
-      `select a.id, a.slot_id, a.staff_id, a.status, st.full_name
+      `select a.id, a.slot_id, a.staff_id, a.status, st.full_name,
+              st.is_placeholder,
+              (st.invite_token is not null and st.invite_accepted_at is null) as invite_pending,
+              st.email, st.phone, st.profession_code, st.profession_other
        from assignments a
        join staff st on st.id = a.staff_id
        where a.slot_id = any($1::uuid[])
@@ -243,9 +263,20 @@ export async function loadBoard(input: {
         id: row.id,
         staffId: row.staff_id,
         status: row.status,
-        fullName: admin
-          ? row.full_name
-          : row.full_name.trim().split(/\s+/).slice(0, 1).join(" "),
+        // Always send the full name. The board decides what to show: admins
+        // see it whole, staff see the doctor's first name (see shortName()).
+        // Truncating here made every "Dr. Amina Yusuf" collapse to "Dr.".
+        fullName: row.full_name,
+        isPlaceholder: Boolean(row.is_placeholder),
+        invitePending: Boolean(row.invite_pending),
+        ...(admin
+          ? {
+              email: row.email,
+              phone: row.phone,
+              professionCode: row.profession_code,
+              professionOther: row.profession_other,
+            }
+          : {}),
       })),
       ...(admin
         ? {
