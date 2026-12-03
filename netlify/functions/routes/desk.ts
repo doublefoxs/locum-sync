@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { one } from "../lib/db.js";
+import { many, one } from "../lib/db.js";
 import {
   issueDeskQrToken,
   issueDeskSession,
@@ -8,6 +8,9 @@ import {
 } from "../lib/deskAuth.js";
 import { HttpError, json, parseBody, readJson } from "../lib/http.js";
 import { listDeskFeed, listDeskShifts } from "../lib/attendance.js";
+import { loadBoard } from "../lib/board.js";
+import { monthBounds } from "../lib/time.js";
+import { isLaunchRoster } from "../lib/env.js";
 
 const uuid = z.string().regex(/^[0-9a-f-]{36}$/i, "Invalid id");
 
@@ -54,10 +57,17 @@ export async function deskToken(req: Request): Promise<Response> {
 
 export async function deskFeed(req: Request): Promise<Response> {
   const session = await requireDeskSession(req);
-  const [hospital, feed, shifts] = await Promise.all([
+  const [hospital, feed, shifts, rosters] = await Promise.all([
     one<{ name: string }>("select name from hospitals where id = $1", [session.hospitalId]),
     listDeskFeed(session.hospitalId),
     listDeskShifts(session.hospitalId),
+    many<{ id: string; name: string; slug: string }>(
+      `select id, name, slug
+       from rosters
+       where hospital_id = $1 and archived_at is null
+       order by name`,
+      [session.hospitalId],
+    ),
   ]);
   await one("update desk_devices set last_seen_at = now() where id = $1", [session.deviceId]);
 
@@ -66,5 +76,58 @@ export async function deskFeed(req: Request): Promise<Response> {
     deviceName: session.name,
     feed,
     shifts,
+    rosters: rosters.filter((r) => isLaunchRoster(r.slug)),
   });
+}
+
+export async function deskBoard(req: Request): Promise<Response> {
+  const session = await requireDeskSession(req);
+  const url = new URL(req.url);
+  const rosterId = (url.searchParams.get("rosterId") ?? "").trim();
+  const month = (url.searchParams.get("month") ?? "").trim();
+
+  if (!rosterId) {
+    throw new HttpError(400, "rosterId is required.", "VALIDATION_ERROR");
+  }
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    throw new HttpError(400, "month must be YYYY-MM.", "VALIDATION_ERROR");
+  }
+
+  const roster = await one<{
+    id: string;
+    name: string;
+    slug: string;
+    hospital_id: string;
+    hospital_name: string;
+    timezone: string;
+  }>(
+    `select r.id, r.name, r.slug, h.id as hospital_id, h.name as hospital_name, h.timezone
+     from rosters r
+     join hospitals h on h.id = r.hospital_id
+     where r.id = $1 and r.archived_at is null`,
+    [rosterId],
+  );
+  if (!roster || roster.hospital_id !== session.hospitalId) {
+    throw new HttpError(404, "Roster not found.", "ROSTER_NOT_FOUND");
+  }
+  if (!isLaunchRoster(roster.slug)) {
+    throw new HttpError(404, "Roster not found.", "ROSTER_NOT_FOUND");
+  }
+
+  const { from, to } = monthBounds(month);
+  const board = await loadBoard({
+    staffId: "00000000-0000-0000-0000-000000000000",
+    rosterId: roster.id,
+    from,
+    to,
+    admin: true,
+    roster,
+  });
+
+  // Desk is read-only: no management actions.
+  board.canManage = false;
+  board.me = { staffId: "" };
+
+  await one("update desk_devices set last_seen_at = now() where id = $1", [session.deviceId]);
+  return json(board);
 }
