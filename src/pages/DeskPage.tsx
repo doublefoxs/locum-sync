@@ -22,7 +22,6 @@ import {
   localDateTimeInput,
 } from "../lib/attendance";
 import { clearDeskSession, getDeskSession, setDeskSession } from "../lib/deskSession";
-import { naira } from "../lib/format";
 import { format, addMonths } from "date-fns";
 import { tokens } from "../lib/tokens";
 import { RosterGrid } from "../components/RosterGrid";
@@ -389,7 +388,7 @@ export function DeskPage() {
                           </div>
                           <div className="mt-1 text-[11px]" style={{ color: tokens.muted }}>
                             {shift.unitName} · {clockTime(shift.startTime)}–{clockTime(shift.endTime)} ·{" "}
-                            {shift.rosterName} · {naira(shift.payNgn)}
+                            {shift.rosterName}
                           </div>
                           <div className="mt-0.5 text-[11px]" style={{ color: tokens.muted }}>
                             {shift.signInAt ? `In ${clockTime(shift.signInAt)}` : "Not signed in"}
@@ -526,6 +525,8 @@ export function DeskPage() {
                 role="staff"
                 busy={false}
                 readOnly
+                showPay={false}
+                showFullNames
                 onCellClick={() => {}}
               />
             ) : null}
