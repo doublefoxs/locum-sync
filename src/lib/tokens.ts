@@ -22,6 +22,10 @@ export const tokens = {
   selectRing: brand,
   danger: "#B23B32",
   dangerTint: "#FBE9E7",
+  dangerBorder: "#F5C6C6",
+  success: "#0F766E",
+  successTint: "#E4F4EF",
+  successBorder: "#A8D5D5",
   blue: "#4059B8",
   blueTint: "#EEF1FC",
   mine: "#0F766E", // distinct colour for the current user's shifts
