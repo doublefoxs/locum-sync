@@ -63,7 +63,14 @@ create table rosters (
 -- ---------- people ----------
 create table staff (
   id                    uuid primary key default gen_random_uuid(),
-  auth_user_id          text not null unique,          -- id from the auth provider (e.g. neon_auth user id)
+  auth_user_id          text unique,                   -- id from the auth provider (null for an off-roster doctor)
+  is_placeholder        boolean not null default false, -- recorded by an admin, no account yet
+  invite_token          text,                          -- secret in /join/doctor/<token>
+  invite_roster_id      uuid references rosters(id),
+  invite_sent_at        timestamptz,
+  invite_accepted_at    timestamptz,
+  invite_expires_at     timestamptz,
+  merged_into_staff_id  uuid references staff(id),      -- set when a placeholder is linked to a real login
   full_name             text not null,
   email                 text,
   phone                 text,
@@ -87,6 +94,12 @@ create table staff (
   created_at            timestamptz not null default now(),
   updated_at            timestamptz not null default now()
 );
+create unique index staff_invite_token_key
+  on staff (invite_token)
+  where invite_token is not null;
+create index staff_placeholder_idx
+  on staff (is_placeholder)
+  where is_placeholder;
 
 -- hospital-wide roles (super admin, finance)
 create table hospital_roles (
