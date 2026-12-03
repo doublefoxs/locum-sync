@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Zap } from "lucide-react";
+import { AlertTriangle, Copy, Mail, Pencil, UserPlus, Zap } from "lucide-react";
 import { api, ApiError } from "../lib/api";
+import { PROFESSIONS } from "../lib/constants";
 import {
   durationLabel,
   longDateLabel,
@@ -49,6 +50,18 @@ export function SlotEditorModal({
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [releasingId, setReleasingId] = useState<string | null>(null);
+  const [doctorForm, setDoctorForm] = useState<{
+    assignmentId: string | null;
+    fullName: string;
+    email: string;
+    phone: string;
+    professionCode: string;
+    professionOther: string;
+  } | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+  const [invitingId, setInvitingId] = useState<string | null>(null);
+  const [inviteLink, setInviteLink] = useState("");
+  const [inviteNotice, setInviteNotice] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -72,6 +85,13 @@ export function SlotEditorModal({
     setTargetStaffId(slot?.targetStaffIds?.[0] ?? "");
     setError("");
   }, [open, slot, unit, timezone]);
+
+  useEffect(() => {
+    if (!open) return;
+    setDoctorForm(null);
+    setInviteLink("");
+    setInviteNotice("");
+  }, [open, slot?.id]);
 
   const timeChanged =
     slot !== null && timeInput(slot.startAt, timezone) !== startTime;
@@ -138,6 +158,91 @@ export function SlotEditorModal({
       setError(err instanceof ApiError ? err.message : "Could not remove the person.");
     } finally {
       setReleasingId(null);
+    }
+  };
+
+  const openDoctorForm = (claimant?: BoardClaimant) => {
+    setError("");
+    setInviteLink("");
+    setInviteNotice("");
+    setDoctorForm({
+      assignmentId: claimant?.id ?? null,
+      fullName: claimant?.fullName ?? "",
+      email: claimant?.email ?? "",
+      phone: claimant?.phone ?? "",
+      professionCode: claimant?.professionCode ?? "",
+      professionOther: claimant?.professionOther ?? "",
+    });
+  };
+
+  const saveDoctor = async () => {
+    if (!doctorForm || !slot) return;
+    setError("");
+    setDoctorBusy(true);
+    try {
+      const body = {
+        fullName: doctorForm.fullName.trim(),
+        email: doctorForm.email.trim() || null,
+        phone: doctorForm.phone.trim() || null,
+        professionCode: doctorForm.professionCode || null,
+        professionOther:
+          doctorForm.professionCode === "other"
+            ? doctorForm.professionOther.trim() || null
+            : null,
+      };
+      if (doctorForm.assignmentId) {
+        await api(`/assignments/${doctorForm.assignmentId}/doctor`, {
+          method: "PATCH",
+          body,
+        });
+      } else {
+        await api(`/slots/${slot.id}/off-roster`, {
+          method: "POST",
+          body,
+        });
+      }
+      setDoctorForm(null);
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not save the doctor.");
+    } finally {
+      setDoctorBusy(false);
+    }
+  };
+
+  const sendInvite = async (claimant: BoardClaimant) => {
+    setError("");
+    setInvitingId(claimant.id);
+    setInviteLink("");
+    setInviteNotice("");
+    try {
+      const result = await api<{ path: string; emailed: boolean }>(
+        `/assignments/${claimant.id}/invite`,
+        { method: "POST" },
+      );
+      setInviteLink(`${window.location.origin}${result.path}`);
+      setInviteNotice(
+        result.emailed
+          ? "Invite email sent. You can also copy the link below."
+          : "Invite link ready. Copy it and send it to the doctor.",
+      );
+      await onSaved();
+    } catch (err) {
+      setError(
+        err instanceof ApiError ? err.message : "Could not create the invite.",
+      );
+    } finally {
+      setInvitingId(null);
+    }
+  };
+
+  const copyInvite = async () => {
+    if (!inviteLink) return;
+    try {
+      await navigator.clipboard.writeText(inviteLink);
+      setInviteNotice("Invite link copied.");
+    } catch {
+      setInviteNotice("Copy the link below.");
     }
   };
 
@@ -226,7 +331,7 @@ export function SlotEditorModal({
               Assigned staff
             </div>
             {slot.claimants.map((claimant) => (
-              <div key={claimant.id} className="flex items-center justify-between gap-2">
+              <div key={claimant.id} className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <span className="truncate text-xs font-semibold" style={{ color: tokens.ink }}>
                     {claimant.fullName}
@@ -242,24 +347,225 @@ export function SlotEditorModal({
                   >
                     {claimant.status.replaceAll("_", " ")}
                   </Pill>
+                  {claimant.isPlaceholder ? (
+                    <Pill tone="open">Not registered</Pill>
+                  ) : null}
+                  {claimant.isPlaceholder && claimant.invitePending ? (
+                    <Pill tone="blue">Invite pending</Pill>
+                  ) : null}
                 </div>
-                {RELEASABLE_STATUSES.has(claimant.status) ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    loading={releasingId === claimant.id}
-                    disabled={saving || releasingId !== null}
-                    style={{ color: tokens.danger }}
-                    onClick={() => void release(claimant)}
-                  >
-                    Remove
-                  </Button>
-                ) : null}
+                <div className="flex flex-wrap items-center gap-1">
+                  {claimant.isPlaceholder ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Pencil size={12} />}
+                        disabled={saving || doctorBusy || invitingId !== null}
+                        onClick={() => openDoctorForm(claimant)}
+                      >
+                        Edit
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Mail size={12} />}
+                        loading={invitingId === claimant.id}
+                        disabled={saving || doctorBusy || releasingId !== null}
+                        onClick={() => void sendInvite(claimant)}
+                      >
+                        {claimant.invitePending ? "Resend invite" : "Send invite"}
+                      </Button>
+                    </>
+                  ) : null}
+                  {RELEASABLE_STATUSES.has(claimant.status) ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      loading={releasingId === claimant.id}
+                      disabled={saving || releasingId !== null || doctorBusy}
+                      style={{ color: tokens.danger }}
+                      onClick={() => void release(claimant)}
+                    >
+                      Remove
+                    </Button>
+                  ) : null}
+                </div>
               </div>
             ))}
             <div className="text-[10px]" style={{ color: tokens.muted }}>
-              Removing someone frees their seat and notifies them.
+              Removing someone frees their seat and notifies them. Doctors marked
+              “Not registered” were recorded by an admin and have no account yet.
             </div>
+          </section>
+        ) : null}
+
+        {mode === "edit" && slot ? (
+          <section
+            className="flex flex-col gap-2 rounded-xl p-3"
+            style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="text-xs font-extrabold" style={{ color: tokens.ink }}>
+                  Doctor not registered?
+                </div>
+                <div className="text-[10px]" style={{ color: tokens.muted }}>
+                  Record a doctor who worked this shift but has no Locum Sync
+                  account. You can invite them to create a profile later.
+                </div>
+              </div>
+              {!doctorForm ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<UserPlus size={13} />}
+                  disabled={
+                    doctorBusy ||
+                    invitingId !== null ||
+                    slot.taken >= slot.capacity
+                  }
+                  onClick={() => openDoctorForm()}
+                >
+                  Add doctor
+                </Button>
+              ) : null}
+            </div>
+
+            {!doctorForm && slot.taken >= slot.capacity ? (
+              <div className="text-[10px]" style={{ color: tokens.amberInk }}>
+                This shift is full. Add a seat before recording another doctor.
+              </div>
+            ) : null}
+
+            {doctorForm ? (
+              <div className="flex flex-col gap-2">
+                <Field label="Full name" required>
+                  <TextInput
+                    value={doctorForm.fullName}
+                    onChange={(event) =>
+                      setDoctorForm((current) =>
+                        current
+                          ? { ...current, fullName: event.target.value }
+                          : current,
+                      )
+                    }
+                    placeholder="Dr. Amina Yusuf"
+                  />
+                </Field>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Field label="Email" hint="Used for the invite link.">
+                    <TextInput
+                      type="email"
+                      value={doctorForm.email}
+                      onChange={(event) =>
+                        setDoctorForm((current) =>
+                          current
+                            ? { ...current, email: event.target.value }
+                            : current,
+                        )
+                      }
+                      placeholder="doctor@example.com"
+                    />
+                  </Field>
+                  <Field label="Phone">
+                    <TextInput
+                      type="tel"
+                      value={doctorForm.phone}
+                      onChange={(event) =>
+                        setDoctorForm((current) =>
+                          current
+                            ? { ...current, phone: event.target.value }
+                            : current,
+                        )
+                      }
+                      placeholder="08012345678"
+                    />
+                  </Field>
+                </div>
+                <Field label="Profession" hint="The doctor can confirm this later.">
+                  <Select
+                    value={doctorForm.professionCode}
+                    onChange={(event) =>
+                      setDoctorForm((current) =>
+                        current
+                          ? {
+                              ...current,
+                              professionCode: event.target.value,
+                            }
+                          : current,
+                      )
+                    }
+                  >
+                    <option value="">Not sure yet</option>
+                    {PROFESSIONS.map((profession) => (
+                      <option key={profession.code} value={profession.code}>
+                        {profession.label}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                {doctorForm.professionCode === "other" ? (
+                  <Field label="Profession (other)" required>
+                    <TextInput
+                      value={doctorForm.professionOther}
+                      onChange={(event) =>
+                        setDoctorForm((current) =>
+                          current
+                            ? {
+                                ...current,
+                                professionOther: event.target.value,
+                              }
+                            : current,
+                        )
+                      }
+                      placeholder="e.g. Anaesthetist"
+                    />
+                  </Field>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    loading={doctorBusy}
+                    disabled={!doctorForm.fullName.trim()}
+                    onClick={() => void saveDoctor()}
+                  >
+                    {doctorForm.assignmentId ? "Save details" : "Add to shift"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={doctorBusy}
+                    onClick={() => setDoctorForm(null)}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {inviteNotice ? <Banner tone="success">{inviteNotice}</Banner> : null}
+            {inviteLink ? (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-lg p-2"
+                style={{
+                  background: tokens.surface,
+                  border: `1px solid ${tokens.border}`,
+                }}
+              >
+                <code className="min-w-0 flex-1 truncate text-[10px]" style={{ color: tokens.ink }}>
+                  {inviteLink}
+                </code>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<Copy size={12} />}
+                  onClick={() => void copyInvite()}
+                >
+                  Copy
+                </Button>
+              </div>
+            ) : null}
           </section>
         ) : null}
 

@@ -438,6 +438,11 @@ export function RosterGrid({
       };
     }
 
+    // Check if any claimant needs reconfirmation
+    const hasPendingReconfirm = (slot.claimants ?? []).some(
+      (c) => c.status === "pending_reconfirmation",
+    );
+
     if (role === "staff" && slot.myAssignmentId) {
       const pending = slot.myStatus === "pending_reconfirmation";
       return {
@@ -451,6 +456,23 @@ export function RosterGrid({
             : "You",
         cursor: "pointer",
         icon: pending ? <Clock size={11} /> : <Check size={11} />,
+      };
+    }
+
+    // Show reconfirmation indicator for admin or for other doctors' shifts
+    if (hasPendingReconfirm) {
+      const isAdmin = role === "admin";
+      const pendingNames = slot.claimants
+        ?.filter((c) => c.status === "pending_reconfirmation")
+        .map((c) => (isAdmin ? c.fullName : shortName(c.fullName)))
+        .join(", ") ?? "Reconfirm";
+      return {
+        bg: tokens.amberTint,
+        border: tokens.amberBorder,
+        color: tokens.amberInk,
+        label: isAdmin ? "Reconfirm" : pendingNames,
+        cursor: "pointer",
+        icon: <Clock size={11} />,
       };
     }
 
@@ -481,7 +503,8 @@ export function RosterGrid({
     }
 
     if (full) {
-      const name = shortName(slot.claimants?.[0]?.fullName);
+      const rawName = (slot.claimants?.[0]?.fullName ?? "").trim();
+      const name = role === "admin" ? rawName : shortName(rawName);
       return {
         bg: tokens.primaryTint,
         border: tokens.primary,
@@ -500,10 +523,12 @@ export function RosterGrid({
 
     const targetList =
       role === "admin" && slot.targetNames?.length
-        ? slot.targetNames.map(shortName).filter(Boolean)
+        ? slot.targetNames.map((n) => n.trim()).filter(Boolean)
         : [];
+    const seatedRaw =
+      slot.taken > 0 ? (slot.claimants?.[0]?.fullName ?? "").trim() : "";
     const seatedName =
-      slot.taken > 0 ? shortName(slot.claimants?.[0]?.fullName) : "";
+      role === "admin" ? seatedRaw : shortName(seatedRaw);
     return {
       bg: tokens.amberTint,
       border: tokens.amberBorder,
@@ -1052,6 +1077,9 @@ export function RosterGrid({
         <span className="flex items-center gap-1.5">
           <span style={{ width: 11, height: 11, background: tokens.amberTint, border: `1px solid ${tokens.amberBorder}`, borderRadius: 3, display: "inline-block" }} />
           Needs cover
+        </span>
+        <span className="flex items-center gap-1.5">
+          <Clock size={11} color={tokens.amberInk} /> Needs reconfirm
         </span>
         <span className="flex items-center gap-1.5">
           <span style={{ width: 11, height: 11, background: tokens.primaryTint, border: `1px solid ${tokens.primary}`, borderRadius: 3, display: "inline-block" }} />
