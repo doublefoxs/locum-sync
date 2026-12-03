@@ -270,7 +270,7 @@ type SlotRow = {
   timezone: string;
 };
 
-async function loadSlot(slotId: string): Promise<SlotRow> {
+export async function loadSlot(slotId: string): Promise<SlotRow> {
   const slot = await one<SlotRow>(
     `select s.id, s.roster_id, s.unit_id, s.slot_date::text as slot_date,
             s.start_at, s.end_at, s.pay_ngn, s.capacity, s.visibility,
