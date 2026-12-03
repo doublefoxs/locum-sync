@@ -91,6 +91,12 @@ export type BoardClaimant = {
   staffId: string;
   status: string;
   fullName: string;
+  isPlaceholder?: boolean;
+  invitePending?: boolean;
+  email?: string | null;
+  phone?: string | null;
+  professionCode?: string | null;
+  professionOther?: string | null;
 };
 
 export type BoardSlot = {
@@ -404,4 +410,61 @@ export type InviteSettings = {
   rosterInviteSlug: string;
   rosterInviteActive: boolean;
   rosterSlug: string;
+};
+
+export type DoctorShift = {
+  assignmentId: string;
+  slotId: string;
+  unitName: string;
+  slotDate: string;
+  startAt: string;
+  endAt: string;
+  status: string;
+  payNgn: number;
+};
+
+export type DoctorSummary = {
+  staffId: string;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  professionCode: string | null;
+  isPlaceholder: boolean;
+  invitePending: boolean;
+  shiftCount: number;
+  completedCount: number;
+  totalPayNgn: number;
+  lastShiftAt: string | null;
+  shifts: DoctorShift[];
+};
+
+export type DoctorSearchResponse = {
+  query: string;
+  doctors: DoctorSummary[];
+};
+
+export type DoctorInviteInfo = {
+  accepted: boolean;
+  doctorName?: string;
+  expiresAt?: string | null;
+  hospital?: {
+    name: string;
+    slug: string;
+    timezone: string;
+  };
+  roster?: {
+    id: string;
+    name: string;
+    slug: string;
+    professionCodes: string[];
+  };
+  doctor?: {
+    fullName: string;
+    email: string | null;
+    phone: string | null;
+    professionCode: string | null;
+    professionOther: string | null;
+    nyscStatus: NyscStatus;
+  };
+  shifts?: DoctorShift[];
 };
