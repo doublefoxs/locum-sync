@@ -56,6 +56,8 @@ type RosterGridProps = {
   onAddUnit?: () => void;
   busy?: boolean;
   readOnly?: boolean;
+  showPay?: boolean;
+  showFullNames?: boolean;
 };
 
 function monthDates(month: string): string[] {
@@ -84,7 +86,10 @@ export function RosterGrid({
   onAddUnit,
   busy,
   readOnly = false,
+  showPay = true,
+  showFullNames,
 }: RosterGridProps) {
+  const fullNames = showFullNames ?? role === "admin";
   const dates = useMemo(() => monthDates(month), [month]);
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
@@ -465,16 +470,15 @@ export function RosterGrid({
 
     // Show reconfirmation indicator for admin or for other doctors' shifts
     if (hasPendingReconfirm) {
-      const isAdmin = role === "admin";
       const pendingNames = slot.claimants
         ?.filter((c) => c.status === "pending_reconfirmation")
-        .map((c) => (isAdmin ? c.fullName : shortName(c.fullName)))
+        .map((c) => (fullNames ? c.fullName : shortName(c.fullName)))
         .join(", ") ?? "Reconfirm";
       return {
         bg: tokens.amberTint,
         border: tokens.amberBorder,
         color: tokens.amberInk,
-        label: isAdmin ? "Reconfirm" : pendingNames,
+        label: fullNames ? "Reconfirm" : pendingNames,
         cursor: "pointer",
         icon: <Clock size={11} />,
       };
@@ -508,7 +512,7 @@ export function RosterGrid({
 
     if (full) {
       const rawName = (slot.claimants?.[0]?.fullName ?? "").trim();
-      const name = role === "admin" ? rawName : shortName(rawName);
+      const name = fullNames ? rawName : shortName(rawName);
       return {
         bg: tokens.primaryTint,
         border: tokens.primary,
@@ -531,8 +535,7 @@ export function RosterGrid({
         : [];
     const seatedRaw =
       slot.taken > 0 ? (slot.claimants?.[0]?.fullName ?? "").trim() : "";
-    const seatedName =
-      role === "admin" ? seatedRaw : shortName(seatedRaw);
+    const seatedName = fullNames ? seatedRaw : shortName(seatedRaw);
     return {
       bg: tokens.amberTint,
       border: tokens.amberBorder,
@@ -656,17 +659,19 @@ export function RosterGrid({
                 >
                   {unit.durationLabel}
                 </div>
-                <div
-                  className="truncate text-[10px] font-semibold"
-                  style={{
-                    color:
-                      unit.defaultPayNgn > 0 ? tokens.primary : tokens.amberInk,
-                  }}
-                >
-                  {unit.defaultPayNgn > 0
-                    ? naira(unit.defaultPayNgn)
-                    : "Pay not set"}
-                </div>
+                {showPay ? (
+                  <div
+                    className="truncate text-[10px] font-semibold"
+                    style={{
+                      color:
+                        unit.defaultPayNgn > 0 ? tokens.primary : tokens.amberInk,
+                    }}
+                  >
+                    {unit.defaultPayNgn > 0
+                      ? naira(unit.defaultPayNgn)
+                      : "Pay not set"}
+                  </div>
+                ) : null}
                 {role === "admin" ? (
                   <div className="flex flex-wrap items-center gap-1 pt-0.5">
                     <span
