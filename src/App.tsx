@@ -27,6 +27,11 @@ const FinancePage = lazy(() =>
 const JoinPage = lazy(() =>
   import("./pages/JoinPage").then((m) => ({ default: m.JoinPage })),
 );
+const DoctorInvitePage = lazy(() =>
+  import("./pages/DoctorInvitePage").then((m) => ({
+    default: m.DoctorInvitePage,
+  })),
+);
 
 function Loader() {
   return (
@@ -106,6 +111,14 @@ export function App() {
             element={
               <Suspense fallback={<Loader />}>
                 <DeskPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/join/doctor/:token"
+            element={
+              <Suspense fallback={<Loader />}>
+                <DoctorInvitePage />
               </Suspense>
             }
           />
