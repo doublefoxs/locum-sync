@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addMonths, format } from "date-fns";
-import { ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Trash2, X } from "lucide-react";
 import { ClaimModal } from "../components/ClaimModal";
 import { MyShiftModal } from "../components/MyShiftModal";
 import { RosterGrid } from "../components/RosterGrid";
@@ -50,6 +50,105 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
   const [myShift, setMyShift] = useState<{ slot: BoardSlot; unit: BoardUnit } | null>(null);
   const [myShiftError, setMyShiftError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<BoardUnit | null>(null);
+  const [doctorFilter, setDoctorFilter] = useState<string | null>(null); // null = all, staffId = specific doctor
+  const [doctorSearch, setDoctorSearch] = useState("");
+  const [doctorDropdownOpen, setDoctorDropdownOpen] = useState(false);
+  const doctorFilterRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleClick = (e: MouseEvent) => {
+      if (doctorFilterRef.current && !doctorFilterRef.current.contains(e.target as Node)) {
+        setDoctorDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClick);
+    return () => document.removeEventListener("mousedown", handleClick);
+  }, []);
+
+  // Extract all unique doctors from board slots (claimants)
+  const allDoctors = useMemo((): { staffId: string; fullName: string }[] => {
+    if (!board) return [];
+    const seen = new Map<string, string>();
+    for (const slot of board.slots) {
+      for (const claimant of slot.claimants ?? []) {
+        if (!seen.has(claimant.staffId)) {
+          seen.set(claimant.staffId, claimant.fullName);
+        }
+      }
+    }
+    // Also include roster members who might not have shifts yet
+    for (const member of members) {
+      if (!seen.has(member.staffId)) {
+        seen.set(member.staffId, member.fullName);
+      }
+    }
+    return Array.from(seen.entries())
+      .map(([staffId, fullName]) => ({ staffId, fullName }))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+  }, [board, members]);
+
+  const filteredDoctors = useMemo(() => {
+    const q = doctorSearch.trim().toLowerCase();
+    if (!q) return allDoctors;
+    return allDoctors.filter((d) => d.fullName.toLowerCase().includes(q));
+  }, [allDoctors, doctorSearch]);
+
+  // Filter slots based on selected doctor
+  const filteredSlots = useMemo((): BoardSlot[] => {
+    if (!board || !doctorFilter || doctorFilter === "all") return board?.slots ?? [];
+    return board.slots.filter((slot) =>
+      (slot.claimants ?? []).some((c) => c.staffId === doctorFilter),
+    );
+  }, [board, doctorFilter]);
+
+  // Compute doctor summary when a specific doctor is selected
+  const doctorSummary = useMemo(() => {
+    if (!board || !doctorFilter || doctorFilter === "all") return null;
+    const slots = filteredSlots;
+    let shiftCount = 0;
+    let totalPay = 0;
+    let bookedCount = 0;
+    let pendingReconfirmCount = 0;
+    let checkedInCount = 0;
+    let completedCount = 0;
+    let noShowCount = 0;
+
+    for (const slot of slots) {
+      const claimant = slot.claimants?.find((c) => c.staffId === doctorFilter);
+      if (!claimant) continue;
+      shiftCount += 1;
+      totalPay += slot.payNgn;
+      switch (claimant.status) {
+        case "booked":
+          bookedCount += 1;
+          break;
+        case "pending_reconfirmation":
+          pendingReconfirmCount += 1;
+          break;
+        case "checked_in":
+          checkedInCount += 1;
+          break;
+        case "completed":
+          completedCount += 1;
+          break;
+        case "no_show":
+          noShowCount += 1;
+          break;
+      }
+    }
+
+    return {
+      shiftCount,
+      totalPay,
+      statusBreakdown: {
+        booked: bookedCount,
+        pendingReconfirmation: pendingReconfirmCount,
+        checkedIn: checkedInCount,
+        completed: completedCount,
+        noShow: noShowCount,
+      },
+    };
+  }, [board, doctorFilter, filteredSlots]);
 
   useEffect(() => {
     const choose = async () => {
@@ -279,8 +378,9 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
     });
   };
 
-  const slots = board?.slots ?? [];
-  const openSlots = slots.filter(
+  // Use filtered slots when a doctor is selected, otherwise all slots
+  const displaySlots = doctorFilter && doctorFilter !== "all" ? filteredSlots : board?.slots ?? [];
+  const openSlots = displaySlots.filter(
     (slot) =>
       slot.payNgn > 0 &&
       slot.taken < slot.capacity &&
@@ -291,16 +391,19 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
     (sum, slot) => sum + Math.max(0, slot.capacity - slot.taken),
     0,
   );
-  const seatCount = slots.reduce((sum, slot) => sum + slot.capacity, 0);
-  const myCount = slots.filter((slot) => slot.myAssignmentId).length;
-  const totalPay = slots
+  const seatCount = displaySlots.reduce((sum, slot) => sum + slot.capacity, 0);
+  const myCount = displaySlots.filter((slot) => slot.myAssignmentId).length;
+  const totalPay = displaySlots
     .filter((slot) => slot.myAssignmentId)
     .reduce((sum, slot) => sum + slot.payNgn, 0);
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
+          <label className="text-[11px] font-semibold mb-1 block" style={{ color: tokens.muted }}>
+            Roster
+          </label>
           {rosterOptions.length > 1 ? (
             <Select
               aria-label="Roster"
@@ -324,12 +427,68 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
               {rosterName}
             </h1>
           )}
-          <p className="text-xs" style={{ color: tokens.muted }}>
-            {mode === "admin"
-              ? "Build the board, share targeted shifts and manage staff access."
-              : "Tap an open shift to claim it, or select several and claim them together."}
-          </p>
         </div>
+        {allDoctors.length > 0 && (
+          <div className="relative" ref={doctorFilterRef} style={{ minWidth: 220 }}>
+            <label className="text-[11px] font-semibold mb-1 block" style={{ color: tokens.muted }}>
+              Search doctor
+            </label>
+            <div className="relative">
+              <input
+                type="text"
+                value={doctorFilter ? (allDoctors.find((d) => d.staffId === doctorFilter)?.fullName ?? doctorSearch) : doctorSearch}
+                onChange={(e) => {
+                  setDoctorSearch(e.target.value);
+                  setDoctorFilter(null);
+                  setDoctorDropdownOpen(true);
+                }}
+                onFocus={() => setDoctorDropdownOpen(true)}
+                placeholder="All providers"
+                className="w-full rounded-xl px-3 py-2 text-sm outline-none pr-10"
+                style={{
+                  background: tokens.surface,
+                  border: `1px solid ${tokens.border}`,
+                  color: tokens.ink,
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                }}
+              />
+              {doctorFilter && (
+                <button
+                  type="button"
+                  onClick={() => { setDoctorFilter(null); setDoctorSearch(""); }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded"
+                  style={{ color: tokens.muted }}
+                  aria-label="Clear filter"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+            {doctorDropdownOpen && (
+              <div
+                className="absolute z-20 mt-1 w-full rounded-xl shadow-lg overflow-hidden"
+                style={{ background: tokens.surface, border: `1px solid ${tokens.border}`, maxHeight: 240, overflowY: "auto" }}
+              >
+                {filteredDoctors.map((doc) => (
+                  <button
+                    key={doc.staffId}
+                    type="button"
+                    className="w-full text-left px-3 py-2 text-sm hover:bg-black/5"
+                    style={{ color: doctorFilter === doc.staffId ? tokens.primary : tokens.ink, fontWeight: doctorFilter === doc.staffId ? 700 : 400 }}
+                    onClick={() => { setDoctorFilter(doc.staffId); setDoctorSearch(""); setDoctorDropdownOpen(false); }}
+                  >
+                    {doc.fullName}
+                  </button>
+                ))}
+                {filteredDoctors.length === 0 && (
+                  <div className="px-3 py-2 text-xs" style={{ color: tokens.muted }}>No doctors found</div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
           <button type="button" onClick={() => shiftMonth(-1)} className="flex h-8 w-8 items-center justify-center rounded-lg" style={{ color: tokens.muted }} aria-label="Previous month">
             <ChevronLeft size={16} />
@@ -342,6 +501,11 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           </button>
         </div>
       </div>
+      <p className="text-xs -mt-2" style={{ color: tokens.muted }}>
+        {mode === "admin"
+          ? "Build the board, share targeted shifts and manage staff access."
+          : "Tap an open shift to claim it, or select several and claim them together."}
+      </p>
 
       <div className={`grid gap-2 ${mode === "admin" ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5" : "grid-cols-3"}`}>
         <div className="rounded-xl px-3 py-2.5" style={{ background: tokens.amberTint, border: `1px solid ${tokens.amberBorder}` }}>
@@ -356,7 +520,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
         ) : null}
         <div className="rounded-xl px-3 py-2.5" style={{ background: tokens.primaryTint, border: `1px solid ${tokens.primary}33` }}>
           <div className="text-[10px] font-semibold" style={{ color: tokens.primary }}>{mode === "admin" ? "Shifts scheduled" : "Your claims"}</div>
-          <div className="text-lg font-extrabold" style={{ color: tokens.primary }}>{mode === "admin" ? slots.length : myCount}</div>
+          <div className="text-lg font-extrabold" style={{ color: tokens.primary }}>{mode === "admin" ? displaySlots.length : myCount}</div>
         </div>
         {mode === "admin" ? (
           <div className="rounded-xl px-3 py-2.5" style={{ background: tokens.primaryTint, border: `1px solid ${tokens.primary}33` }}>
@@ -368,13 +532,56 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           <div className="text-[10px] font-semibold" style={{ color: tokens.muted }}>{mode === "admin" ? "Open pay" : "Your month pay"}</div>
           <div className="truncate text-sm font-extrabold" style={{ color: tokens.ink }}>
             {mode === "admin"
-              ? naira(slots.reduce((sum, slot) => sum + slot.payNgn * slot.capacity, 0))
+              ? naira(displaySlots.reduce((sum, slot) => sum + slot.payNgn * slot.capacity, 0))
               : naira(totalPay)}
           </div>
         </div>
       </div>
 
       {error ? <Banner tone="error">{error}</Banner> : null}
+
+      {doctorSummary && (
+        <div
+          className="rounded-2xl p-4 shadow-sm"
+          style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+        >
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div>
+              <div className="text-sm font-bold" style={{ color: tokens.ink }}>
+                {allDoctors.find((d) => d.staffId === doctorFilter)?.fullName}
+              </div>
+              <div className="text-xs" style={{ color: tokens.muted }}>
+                {doctorSummary.shiftCount} {doctorSummary.shiftCount === 1 ? "shift" : "shifts"} · {naira(doctorSummary.totalPay)} total
+              </div>
+            </div>
+            <Button variant="ghost" size="sm" icon={<X size={12} />} onClick={() => setDoctorFilter(null)}>
+              Clear filter
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-center">
+            <div className="rounded-xl p-3" style={{ background: tokens.primaryTint, border: `1px solid ${tokens.primary}33` }}>
+              <div className="text-[10px] font-semibold" style={{ color: tokens.primary }}>Booked</div>
+              <div className="text-lg font-extrabold" style={{ color: tokens.primary }}>{doctorSummary.statusBreakdown.booked}</div>
+            </div>
+            <div className="rounded-xl p-3" style={{ background: tokens.amberTint, border: `1px solid ${tokens.amberBorder}` }}>
+              <div className="text-[10px] font-semibold" style={{ color: tokens.amberInk }}>Reconfirm</div>
+              <div className="text-lg font-extrabold" style={{ color: tokens.amberInk }}>{doctorSummary.statusBreakdown.pendingReconfirmation}</div>
+            </div>
+            <div className="rounded-xl p-3" style={{ background: tokens.successTint, border: `1px solid ${tokens.successBorder}` }}>
+              <div className="text-[10px] font-semibold" style={{ color: tokens.success }}>Checked in</div>
+              <div className="text-lg font-extrabold" style={{ color: tokens.success }}>{doctorSummary.statusBreakdown.checkedIn}</div>
+            </div>
+            <div className="rounded-xl p-3" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
+              <div className="text-[10px] font-semibold" style={{ color: tokens.muted }}>Completed</div>
+              <div className="text-lg font-extrabold" style={{ color: tokens.ink }}>{doctorSummary.statusBreakdown.completed}</div>
+            </div>
+            <div className="rounded-xl p-3" style={{ background: tokens.dangerTint, border: `1px solid ${tokens.dangerBorder}` }}>
+              <div className="text-[10px] font-semibold" style={{ color: tokens.danger }}>No show</div>
+              <div className="text-lg font-extrabold" style={{ color: tokens.danger }}>{doctorSummary.statusBreakdown.noShow}</div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {loading && !board ? (
         <div className="rounded-2xl" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
@@ -383,7 +590,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
       ) : board ? (
         <RosterGrid
           units={board.units}
-          slots={board.slots}
+          slots={displaySlots}
           month={month}
           role={mode}
           busy={busy}

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { Copy, RefreshCw, Shield, Users } from "lucide-react";
-import { Banner, Button, EmptyState, Pill, Progress, Select, Spinner } from "../components/ui";
+import { Copy, RefreshCw, Search, Shield, Users, X } from "lucide-react";
+import { Banner, Button, EmptyState, Pill, Progress, Select, Spinner, TextInput } from "../components/ui";
 import { useSession } from "../context/SessionContext";
 import { nyscStatusLabel, professionLabel } from "../lib/constants";
 import { api, ApiError } from "../lib/api";
-import { relativeTime } from "../lib/format";
+import { longDateLabel, naira, relativeTime } from "../lib/format";
 import { tokens } from "../lib/tokens";
 import type {
   AccessEntry,
   AccessResponse,
+  DoctorSearchResponse,
   InviteSettings,
   NyscStatus,
   RosterListResponse,
@@ -43,6 +44,12 @@ export function AdminStaffPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [doctorQuery, setDoctorQuery] = useState("");
+  const [doctorResults, setDoctorResults] = useState<
+    DoctorSearchResponse["doctors"]
+  >([]);
+  const [doctorSearching, setDoctorSearching] = useState(false);
+  const [doctorError, setDoctorError] = useState("");
 
   useEffect(() => {
     const choose = async () => {
@@ -88,6 +95,39 @@ export function AdminStaffPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const query = doctorQuery.trim();
+    if (!rosterId || query.length < 2) {
+      setDoctorResults([]);
+      setDoctorSearching(false);
+      setDoctorError("");
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setDoctorSearching(true);
+      setDoctorError("");
+      try {
+        const result = await api<DoctorSearchResponse>(
+          `/rosters/${rosterId}/doctors?q=${encodeURIComponent(query)}`,
+        );
+        if (!cancelled) setDoctorResults(result.doctors);
+      } catch (err) {
+        if (!cancelled) {
+          setDoctorError(
+            err instanceof ApiError ? err.message : "Could not search doctors.",
+          );
+        }
+      } finally {
+        if (!cancelled) setDoctorSearching(false);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [doctorQuery, rosterId]);
 
   const act = async (entry: AccessEntry, action: string) => {
     if (!rosterId) return;
@@ -185,6 +225,121 @@ export function AdminStaffPage() {
 
       {error ? <Banner tone="error">{error}</Banner> : null}
       {notice ? <Banner tone="success">{notice}</Banner> : null}
+
+      <div
+        className="rounded-2xl p-4 shadow-sm"
+        style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+      >
+        <div className="flex items-center gap-2">
+          <Search size={16} color={tokens.primary} />
+          <div className="text-sm font-bold" style={{ color: tokens.ink }}>
+            Find a doctor
+          </div>
+        </div>
+        <p className="mt-0.5 text-xs" style={{ color: tokens.muted }}>
+          Search by name or email to see which shifts they worked and how many.
+        </p>
+        <div className="relative mt-3">
+          <TextInput
+            type="search"
+            value={doctorQuery}
+            onChange={(event) => setDoctorQuery(event.target.value)}
+            placeholder="e.g. Amina or amina@example.com"
+            aria-label="Search doctors"
+            style={{ paddingRight: 38 }}
+          />
+          {doctorQuery ? (
+            <button
+              type="button"
+              onClick={() => setDoctorQuery("")}
+              className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg"
+              style={{ color: tokens.muted }}
+              aria-label="Clear search"
+            >
+              <X size={14} />
+            </button>
+          ) : null}
+        </div>
+
+        {doctorError ? (
+          <div className="mt-3">
+            <Banner tone="error">{doctorError}</Banner>
+          </div>
+        ) : null}
+
+        {doctorSearching ? (
+          <Spinner label="Searching doctors" />
+        ) : doctorQuery.trim().length >= 2 && doctorResults.length === 0 ? (
+          <div className="mt-3 text-xs" style={{ color: tokens.muted }}>
+            No doctor matches “{doctorQuery.trim()}” on this roster.
+          </div>
+        ) : null}
+
+        {doctorResults.length > 0 ? (
+          <div className="mt-3 flex flex-col gap-2">
+            {doctorResults.map((doctor) => (
+              <div
+                key={doctor.staffId}
+                className="rounded-xl p-3"
+                style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold" style={{ color: tokens.ink }}>
+                        {doctor.fullName}
+                      </span>
+                      {doctor.isPlaceholder ? (
+                        <Pill tone="open">Not registered</Pill>
+                      ) : null}
+                      {doctor.invitePending ? (
+                        <Pill tone="blue">Invite pending</Pill>
+                      ) : null}
+                    </div>
+                    <div className="mt-0.5 text-xs" style={{ color: tokens.muted }}>
+                      {professionLabel(doctor.professionCode)} ·{" "}
+                      {doctor.email ?? "No email"}
+                      {doctor.phone ? ` · ${doctor.phone}` : ""}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-lg font-extrabold" style={{ color: tokens.primary }}>
+                      {doctor.shiftCount}
+                    </div>
+                    <div className="text-[10px]" style={{ color: tokens.muted }}>
+                      {doctor.shiftCount === 1 ? "shift" : "shifts"}
+                      {doctor.totalPayNgn > 0 ? ` · ${naira(doctor.totalPayNgn)}` : ""}
+                    </div>
+                  </div>
+                </div>
+
+                {doctor.shifts.length > 0 ? (
+                  <div className="mt-2 flex flex-col gap-1">
+                    {doctor.shifts.map((shift) => (
+                      <div
+                        key={shift.assignmentId}
+                        className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                        style={{ color: tokens.muted }}
+                      >
+                        <span style={{ color: tokens.ink }}>
+                          {shift.unitName} · {longDateLabel(shift.slotDate)}
+                        </span>
+                        <span>
+                          {shift.status.replaceAll("_", " ")} · {naira(shift.payNgn)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-[11px]" style={{ color: tokens.muted }}>
+                    No shifts on this roster yet.
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
 
       {invite ? (
         <div className="rounded-2xl p-4 shadow-sm" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
