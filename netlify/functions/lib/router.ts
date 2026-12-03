@@ -5,7 +5,7 @@ import {
   getMyShifts,
   updateProfile,
 } from "../routes/me.js";
-import { getInvite, joinInvite } from "../routes/invite.js";
+import { getInvite, joinInvite, getDoctorInvite, acceptDoctorInvite } from "../routes/invite.js";
 import {
   getInviteSettings,
   getRosterBoard,
@@ -37,6 +37,12 @@ import {
   reconfirmAssignment,
   releaseAssignment,
 } from "../routes/assignments.js";
+import {
+  createOffRosterAssignment,
+  inviteOffRosterAssignment,
+  searchDoctors,
+  updateOffRosterAssignment,
+} from "../routes/doctors.js";
 import {
   getNotifications,
   readAllNotifications,
@@ -94,6 +100,12 @@ add("GET", "/me", getMe);
 add("PUT", "/me/profile", updateProfile);
 add("GET", "/me/shifts", getMyShifts);
 
+add("GET", "/invite/doctor/:token", (req, ctx) =>
+  getDoctorInvite(req, ctx.params.token),
+);
+add("POST", "/invite/doctor/:token/join", (req, ctx) =>
+  acceptDoctorInvite(req, ctx.params.token),
+);
 add("GET", "/invite/:slug", (req, ctx) =>
   getInvite(req, ctx.params.slug),
 );
@@ -113,6 +125,9 @@ add("GET", "/rosters/:id/board", (req, ctx) =>
 );
 add("GET", "/rosters/:id/access", (req, ctx) =>
   listAccess(req, ctx.params.id),
+);
+add("GET", "/rosters/:id/doctors", (req, ctx) =>
+  searchDoctors(req, ctx.params.id),
 );
 add("PATCH", "/rosters/:id/access/:staffId", (req, ctx) =>
   updateAccess(req, ctx.params.id, ctx.params.staffId),
@@ -147,7 +162,17 @@ add("POST", "/slots/:id/seats", (req, ctx) =>
 add("POST", "/slots/:id/claim", (req, ctx) =>
   claimSlot(req, ctx.params.id),
 );
+add("POST", "/slots/:id/off-roster", (req, ctx) =>
+  createOffRosterAssignment(req, ctx.params.id),
+);
 add("POST", "/claims/bulk", bulkClaim);
+
+add("PATCH", "/assignments/:id/doctor", (req, ctx) =>
+  updateOffRosterAssignment(req, ctx.params.id),
+);
+add("POST", "/assignments/:id/invite", (req, ctx) =>
+  inviteOffRosterAssignment(req, ctx.params.id),
+);
 
 add("POST", "/assignments/:id/reconfirm", (req, ctx) =>
   reconfirmAssignment(req, ctx.params.id),
