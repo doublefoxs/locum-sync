@@ -300,6 +300,7 @@ export type DeskFeedResponse = {
   deviceName: string;
   feed: DeskFeedItem[];
   shifts: DeskShift[];
+  rosters: { id: string; name: string; slug: string }[];
 };
 
 export type ScanResult = {
