@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { LogOut, ScanLine } from "lucide-react";
+import { CalendarDays, ChevronLeft, ChevronRight, LogOut, ScanLine } from "lucide-react";
 import {
   Banner,
   Button,
@@ -8,6 +8,7 @@ import {
   Field,
   Modal,
   Pill,
+  Select,
   Spinner,
   TextInput,
   Textarea,
@@ -22,8 +23,11 @@ import {
 } from "../lib/attendance";
 import { clearDeskSession, getDeskSession, setDeskSession } from "../lib/deskSession";
 import { naira } from "../lib/format";
+import { format, addMonths } from "date-fns";
 import { tokens } from "../lib/tokens";
+import { RosterGrid } from "../components/RosterGrid";
 import type {
+  BoardResponse,
   DeskFeedResponse,
   DeskLoginResponse,
   DeskSession,
@@ -47,6 +51,14 @@ export function DeskPage() {
   const [manualSignOut, setManualSignOut] = useState("");
   const [manualNote, setManualNote] = useState("");
   const [manualBusy, setManualBusy] = useState(false);
+
+  const [tab, setTab] = useState<"today" | "board">("today");
+  const [boardRosterId, setBoardRosterId] = useState<string>("");
+  const [boardMonth, setBoardMonth] = useState(() => format(new Date(), "yyyy-MM"));
+  const [boardDay, setBoardDay] = useState<string>(() => format(new Date(), "yyyy-MM-dd"));
+  const [board, setBoard] = useState<BoardResponse | null>(null);
+  const [boardLoading, setBoardLoading] = useState(false);
+  const [boardError, setBoardError] = useState("");
 
   const load = useCallback(async (active: DeskSession) => {
     try {
@@ -88,6 +100,40 @@ export function DeskPage() {
       window.clearInterval(clockTimer);
     };
   }, [session, load]);
+
+  useEffect(() => {
+    if (!feed?.rosters?.length) return;
+    if (!boardRosterId || !feed.rosters.some((r) => r.id === boardRosterId)) {
+      setBoardRosterId(feed.rosters[0].id);
+    }
+  }, [feed, boardRosterId]);
+
+  const loadBoard = useCallback(async () => {
+    if (!session || !boardRosterId) return;
+    setBoardLoading(true);
+    setBoardError("");
+    try {
+      const next = await api<BoardResponse>(
+        `/desk/board?rosterId=${encodeURIComponent(boardRosterId)}&month=${encodeURIComponent(boardMonth)}`,
+        { token: session.token, auth: false },
+      );
+      setBoard(next);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearDeskSession();
+        setSession(null);
+        setLoginError("This desk session expired. Sign in again.");
+        return;
+      }
+      setBoardError(err instanceof ApiError ? err.message : "Could not load the board.");
+    } finally {
+      setBoardLoading(false);
+    }
+  }, [session, boardRosterId, boardMonth]);
+
+  useEffect(() => {
+    if (tab === "board") void loadBoard();
+  }, [tab, loadBoard]);
 
   const login = async () => {
     setLoginBusy(true);
@@ -237,148 +283,254 @@ export function DeskPage() {
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-6xl gap-5 px-5 py-6 lg:grid-cols-[minmax(320px,420px)_1fr]">
-        <section
-          className="rounded-2xl p-6 text-center shadow-sm"
-          style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
-        >
-          <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
-            Staff sign-in / sign-out
-          </div>
-          <div className="mt-1 text-xs" style={{ color: tokens.muted }}>
-            Ask the doctor to scan this code with their Locum Sync app.
-          </div>
-          <div className="mt-5 flex justify-center">
-            {qr ? (
-              <div className="rounded-2xl bg-white p-4" style={{ border: `1px solid ${tokens.border}` }}>
-                <QRCodeSVG value={qr.token} size={220} level="M" includeMargin={false} />
-              </div>
-            ) : (
-              <div className="flex h-[252px] w-[252px] items-center justify-center rounded-2xl">
-                <Spinner label="Preparing code" />
-              </div>
-            )}
-          </div>
-          <div className="mt-5">
-            <div
-              className="h-2 overflow-hidden rounded-full"
-              style={{ background: tokens.staffed }}
-            >
-              <div
-                className="h-full rounded-full transition-all"
-                style={{
-                  width: `${Math.min(100, Math.max(0, remaining))}%`,
-                  background: tokens.primary,
-                }}
-              />
-            </div>
-            <div className="mt-2 text-[11px]" style={{ color: tokens.muted }}>
-              New code in {Math.max(0, Math.ceil((refreshMs - (now - qrLoadedAt)) / 1000))}s
-            </div>
-          </div>
-        </section>
-
-        <div className="flex flex-col gap-5">
-          {error ? <Banner tone="error">{error}</Banner> : null}
-
-          <section
-            className="rounded-2xl p-5 shadow-sm"
-            style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+      <main className="mx-auto max-w-6xl px-5 py-6">
+        <div className="mb-5 flex gap-2">
+          <Button
+            size="sm"
+            variant={tab === "today" ? "primary" : "ghost"}
+            icon={<ScanLine size={14} />}
+            onClick={() => setTab("today")}
           >
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <div>
+            Today
+          </Button>
+          <Button
+            size="sm"
+            variant={tab === "board" ? "primary" : "ghost"}
+            icon={<CalendarDays size={14} />}
+            onClick={() => setTab("board")}
+          >
+            Board
+          </Button>
+        </div>
+
+        {tab === "today" ? (
+          <div className="grid gap-5 lg:grid-cols-[minmax(320px,420px)_1fr]">
+            <section
+              className="rounded-2xl p-6 text-center shadow-sm"
+              style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+            >
+              <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
+                Staff sign-in / sign-out
+              </div>
+              <div className="mt-1 text-xs" style={{ color: tokens.muted }}>
+                Ask the doctor to scan this code with their Locum Sync app.
+              </div>
+              <div className="mt-5 flex justify-center">
+                {qr ? (
+                  <div className="rounded-2xl bg-white p-4" style={{ border: `1px solid ${tokens.border}` }}>
+                    <QRCodeSVG value={qr.token} size={220} level="M" includeMargin={false} />
+                  </div>
+                ) : (
+                  <div className="flex h-[252px] w-[252px] items-center justify-center rounded-2xl">
+                    <Spinner label="Preparing code" />
+                  </div>
+                )}
+              </div>
+              <div className="mt-5">
+                <div
+                  className="h-2 overflow-hidden rounded-full"
+                  style={{ background: tokens.staffed }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, remaining))}%`,
+                      background: tokens.primary,
+                    }}
+                  />
+                </div>
+                <div className="mt-2 text-[11px]" style={{ color: tokens.muted }}>
+                  New code in {Math.max(0, Math.ceil((refreshMs - (now - qrLoadedAt)) / 1000))}s
+                </div>
+              </div>
+            </section>
+
+            <div className="flex flex-col gap-5">
+              {error ? <Banner tone="error">{error}</Banner> : null}
+
+              <section
+                className="rounded-2xl p-5 shadow-sm"
+                style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+              >
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
+                      Today’s shifts
+                    </div>
+                    <div className="text-xs" style={{ color: tokens.muted }}>
+                      Use manual entry only when the QR code is not working.
+                    </div>
+                  </div>
+                  <Pill tone="blue">{feed?.shifts.length ?? 0} listed</Pill>
+                </div>
+                {!feed ? (
+                  <Spinner label="Loading today’s shifts" />
+                ) : feed.shifts.length === 0 ? (
+                  <EmptyState
+                    icon={<ScanLine size={20} />}
+                    title="No shifts today"
+                    body="Claimed shifts for today will appear here."
+                  />
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {feed.shifts.map((shift) => (
+                      <div
+                        key={shift.assignmentId}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-3"
+                        style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold" style={{ color: tokens.ink }}>
+                              {shift.staffName}
+                            </span>
+                            <Pill tone={attendanceTone(shift.state)}>{shift.state}</Pill>
+                            {shift.flagged ? <Pill tone="open">Flagged</Pill> : null}
+                          </div>
+                          <div className="mt-1 text-[11px]" style={{ color: tokens.muted }}>
+                            {shift.unitName} · {clockTime(shift.startTime)}–{clockTime(shift.endTime)} ·{" "}
+                            {shift.rosterName} · {naira(shift.payNgn)}
+                          </div>
+                          <div className="mt-0.5 text-[11px]" style={{ color: tokens.muted }}>
+                            {shift.signInAt ? `In ${clockTime(shift.signInAt)}` : "Not signed in"}
+                            {shift.signOutAt ? ` · Out ${clockTime(shift.signOutAt)}` : ""}
+                          </div>
+                        </div>
+                        <Button size="sm" variant="secondary" onClick={() => openManual(shift)}>
+                          Manual entry
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section
+                className="rounded-2xl p-5 shadow-sm"
+                style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+              >
                 <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
-                  Today’s shifts
+                  Live activity
                 </div>
                 <div className="text-xs" style={{ color: tokens.muted }}>
-                  Use manual entry only when the QR code is not working.
+                  Updates every 15 seconds.
+                </div>
+                {!feed || feed.feed.length === 0 ? (
+                  <div className="py-6 text-center text-xs" style={{ color: tokens.muted }}>
+                    No sign-ins or sign-outs yet today.
+                  </div>
+                ) : (
+                  <div className="mt-3 flex flex-col gap-2">
+                    {feed.feed.map((item, index) => (
+                      <div
+                        key={`${item.eventType}-${item.eventAt}-${index}`}
+                        className="flex items-center justify-between gap-3 rounded-xl px-3 py-2"
+                        style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold" style={{ color: tokens.ink }}>
+                            {item.staffName} · {item.eventType === "sign_in" ? "signed in" : "signed out"}
+                          </div>
+                          <div className="truncate text-[11px]" style={{ color: tokens.muted }}>
+                            {item.unitName} · {item.rosterName}
+                            {item.late ? " · late" : ""}
+                            {item.method && item.method !== "qr" ? ` · ${item.method}` : ""}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-xs font-bold" style={{ color: tokens.primary }}>
+                          {clockTime(item.eventAt)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {boardError ? <Banner tone="error">{boardError}</Banner> : null}
+            <div
+              className="rounded-2xl p-4 shadow-sm flex flex-wrap items-end gap-3"
+              style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
+            >
+              <div style={{ minWidth: 200 }}>
+                <label className="text-[11px] font-semibold mb-1 block" style={{ color: tokens.muted }}>
+                  Roster
+                </label>
+                <Select
+                  value={boardRosterId}
+                  onChange={(e) => setBoardRosterId(e.target.value)}
+                >
+                  {(feed?.rosters ?? []).map((r) => (
+                    <option key={r.id} value={r.id}>{r.name}</option>
+                  ))}
+                </Select>
+              </div>
+              <div style={{ minWidth: 160 }}>
+                <label className="text-[11px] font-semibold mb-1 block" style={{ color: tokens.muted }}>
+                  Month
+                </label>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setBoardMonth(format(addMonths(new Date(`${boardMonth}-01T12:00:00`), -1), "yyyy-MM"))}
+                    className="flex h-9 w-9 items-center justify-center rounded-lg"
+                    style={{ border: `1px solid ${tokens.border}`, color: tokens.muted }}
+                    aria-label="Previous month"
+                  >
+                    <ChevronLeft size={16} />
+                  </button>
+                  <div className="min-w-24 text-center text-xs font-bold" style={{ color: tokens.ink }}>
+                    {format(new Date(`${boardMonth}-01T12:00:00`), "MMMM yyyy")}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setBoardMonth(format(addMonths(new Date(`${boardMonth}-01T12:00:00`), 1), "yyyy-MM"))}
+                    className="flex h-9 w-9 items-center justify-center rounded-lg"
+                    style={{ border: `1px solid ${tokens.border}`, color: tokens.muted }}
+                    aria-label="Next month"
+                  >
+                    <ChevronRight size={16} />
+                  </button>
                 </div>
               </div>
-              <Pill tone="blue">{feed?.shifts.length ?? 0} listed</Pill>
-            </div>
-            {!feed ? (
-              <Spinner label="Loading today’s shifts" />
-            ) : feed.shifts.length === 0 ? (
-              <EmptyState
-                icon={<ScanLine size={20} />}
-                title="No shifts today"
-                body="Claimed shifts for today will appear here."
-              />
-            ) : (
-              <div className="flex flex-col gap-2">
-                {feed.shifts.map((shift) => (
-                  <div
-                    key={shift.assignmentId}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3 py-3"
-                    style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-bold" style={{ color: tokens.ink }}>
-                          {shift.staffName}
-                        </span>
-                        <Pill tone={attendanceTone(shift.state)}>{shift.state}</Pill>
-                        {shift.flagged ? <Pill tone="open">Flagged</Pill> : null}
-                      </div>
-                      <div className="mt-1 text-[11px]" style={{ color: tokens.muted }}>
-                        {shift.unitName} · {clockTime(shift.startTime)}–{clockTime(shift.endTime)} ·{" "}
-                        {shift.rosterName} · {naira(shift.payNgn)}
-                      </div>
-                      <div className="mt-0.5 text-[11px]" style={{ color: tokens.muted }}>
-                        {shift.signInAt ? `In ${clockTime(shift.signInAt)}` : "Not signed in"}
-                        {shift.signOutAt ? ` · Out ${clockTime(shift.signOutAt)}` : ""}
-                      </div>
-                    </div>
-                    <Button size="sm" variant="secondary" onClick={() => openManual(shift)}>
-                      Manual entry
-                    </Button>
-                  </div>
-                ))}
+              <div style={{ minWidth: 160 }}>
+                <label className="text-[11px] font-semibold mb-1 block" style={{ color: tokens.muted }}>
+                  Day (optional)
+                </label>
+                <input
+                  type="date"
+                  value={boardDay.startsWith(boardMonth) ? boardDay : ""}
+                  onChange={(e) => setBoardDay(e.target.value)}
+                  className="w-full rounded-xl px-3 py-2 text-sm outline-none"
+                  style={{ background: tokens.bg, border: `1px solid ${tokens.border}`, color: tokens.ink }}
+                />
               </div>
-            )}
-          </section>
+              {boardDay && boardDay.startsWith(boardMonth) && (
+                <Button size="sm" variant="ghost" onClick={() => setBoardDay("")}>
+                  Show full month
+                </Button>
+              )}
+            </div>
 
-          <section
-            className="rounded-2xl p-5 shadow-sm"
-            style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}
-          >
-            <div className="text-sm font-extrabold" style={{ color: tokens.ink }}>
-              Live activity
-            </div>
-            <div className="text-xs" style={{ color: tokens.muted }}>
-              Updates every 15 seconds.
-            </div>
-            {!feed || feed.feed.length === 0 ? (
-              <div className="py-6 text-center text-xs" style={{ color: tokens.muted }}>
-                No sign-ins or sign-outs yet today.
+            {boardLoading && !board ? (
+              <div className="rounded-2xl p-6" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
+                <Spinner label="Loading board" />
               </div>
-            ) : (
-              <div className="mt-3 flex flex-col gap-2">
-                {feed.feed.map((item, index) => (
-                  <div
-                    key={`${item.eventType}-${item.eventAt}-${index}`}
-                    className="flex items-center justify-between gap-3 rounded-xl px-3 py-2"
-                    style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold" style={{ color: tokens.ink }}>
-                        {item.staffName} · {item.eventType === "sign_in" ? "signed in" : "signed out"}
-                      </div>
-                      <div className="truncate text-[11px]" style={{ color: tokens.muted }}>
-                        {item.unitName} · {item.rosterName}
-                        {item.late ? " · late" : ""}
-                        {item.method && item.method !== "qr" ? ` · ${item.method}` : ""}
-                      </div>
-                    </div>
-                    <div className="shrink-0 text-xs font-bold" style={{ color: tokens.primary }}>
-                      {clockTime(item.eventAt)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
+            ) : board ? (
+              <RosterGrid
+                units={board.units}
+                slots={boardDay && boardDay.startsWith(boardMonth) ? board.slots.filter((s) => s.slotDate === boardDay) : board.slots}
+                month={boardMonth}
+                role="staff"
+                busy={false}
+                readOnly
+                onCellClick={() => {}}
+              />
+            ) : null}
+          </div>
+        )}
       </main>
 
       <Modal
