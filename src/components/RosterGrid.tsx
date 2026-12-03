@@ -55,6 +55,7 @@ type RosterGridProps = {
   onReorderUnits?: (unitIds: string[]) => Promise<void> | void;
   onAddUnit?: () => void;
   busy?: boolean;
+  readOnly?: boolean;
 };
 
 function monthDates(month: string): string[] {
@@ -82,6 +83,7 @@ export function RosterGrid({
   onReorderUnits,
   onAddUnit,
   busy,
+  readOnly = false,
 }: RosterGridProps) {
   const dates = useMemo(() => monthDates(month), [month]);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -206,7 +208,8 @@ export function RosterGrid({
   // Anything a staff member can open: a shift to claim, or their own shift to
   // look at and release. Admins can open every cell.
   const openable = (cell: Cell): boolean =>
-    role === "admin" || Boolean(cell.slot?.myAssignmentId) || eligible(cell);
+    !readOnly &&
+    (role === "admin" || Boolean(cell.slot?.myAssignmentId) || eligible(cell));
 
   // One shift per date: rows are days, and two units on the same day usually
   // overlap in time, so only one cell per row can ever be part of a selection.
@@ -225,7 +228,7 @@ export function RosterGrid({
     );
 
   // Touch devices require a hold to open a shift; computers keep single click.
-  const staffMustHold = role === "staff" && touchDevice;
+  const staffMustHold = role === "staff" && touchDevice && !readOnly;
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
@@ -263,6 +266,7 @@ export function RosterGrid({
     cell: Cell,
   ) => {
     if (busy || event.button !== 0) return;
+    if (readOnly) return;
 
     if (selectMode) {
       // Multi-select stays tap-based so drag-to-select keeps working.
@@ -543,7 +547,7 @@ export function RosterGrid({
             : slot.capacity > 1
               ? `Needs cover (${slot.taken}/${slot.capacity})`
               : "Needs cover",
-      cursor: "pointer",
+      cursor: readOnly ? "default" : "pointer",
       icon: targeted ? <Zap size={11} /> : null,
     };
   };
@@ -822,31 +826,35 @@ export function RosterGrid({
         <div>
           <div className="text-sm font-bold text-white">Month board</div>
           <div className="text-[11px] text-white/70">
-            {role === "admin"
-              ? selectMode
-                ? "Tap shifts to select them — one per day. Then make them vacant or add shifts in one go."
-                : "Tap a shift to edit it. Use Select shifts to make several vacant at once."
-              : selectMode
-                ? "Tap open shifts to select them — one per day — then claim them together."
-                : staffMustHold
-                  ? "Press and hold an open shift to claim it. Use Select to pick several at once."
-                  : "Tap an open shift to claim it. Use Select to pick several at once."}
+            {readOnly
+              ? "View shifts and vacancies for the selected month."
+              : role === "admin"
+                ? selectMode
+                  ? "Tap shifts to select them — one per day. Then make them vacant or add shifts in one go."
+                  : "Tap a shift to edit it. Use Select shifts to make several vacant at once."
+                : selectMode
+                  ? "Tap open shifts to select them — one per day — then claim them together."
+                  : staffMustHold
+                    ? "Press and hold an open shift to claim it. Use Select to pick several at once."
+                    : "Tap an open shift to claim it. Use Select to pick several at once."}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant={selectMode ? "amber" : "secondary"}
-            icon={selectMode ? <X size={13} /> : <ListChecks size={13} />}
-            onClick={toggleSelectMode}
-          >
-            {selectMode
-              ? "Done selecting"
-              : role === "admin"
-                ? "Select shifts"
-                : "Select"}
-          </Button>
-          {role === "admin" ? (
+          {!readOnly ? (
+            <Button
+              size="sm"
+              variant={selectMode ? "amber" : "secondary"}
+              icon={selectMode ? <X size={13} /> : <ListChecks size={13} />}
+              onClick={toggleSelectMode}
+            >
+              {selectMode
+                ? "Done selecting"
+                : role === "admin"
+                  ? "Select shifts"
+                  : "Select"}
+            </Button>
+          ) : null}
+          {role === "admin" && !readOnly ? (
             <Button
               variant="amber"
               size="sm"
