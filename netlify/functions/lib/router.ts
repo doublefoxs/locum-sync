@@ -54,7 +54,7 @@ import {
   manualAttendance,
   scanAttendance,
 } from "../routes/attendance.js";
-import { deskFeed, deskLogin, deskToken } from "../routes/desk.js";
+import { deskBoard, deskFeed, deskLogin, deskToken } from "../routes/desk.js";
 import {
   createAdminDeskDevice,
   listAdminDeskDevices,
@@ -196,6 +196,7 @@ add("POST", "/notifications/read-all", readAllNotifications);
 add("POST", "/desk/login", deskLogin);
 add("POST", "/desk/token", deskToken);
 add("GET", "/desk/feed", deskFeed);
+add("GET", "/desk/board", deskBoard);
 
 add("POST", "/attendance/scan", scanAttendance);
 add("POST", "/attendance/manual", manualAttendance);
