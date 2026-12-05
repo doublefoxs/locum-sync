@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { CalendarDays, ChevronLeft, ChevronRight, LogOut, ScanLine } from "lucide-react";
+import { CalendarDays, ChevronLeft, ChevronRight, Eye, EyeOff, LogOut, ScanLine } from "lucide-react";
 import {
   Banner,
   Button,
@@ -34,11 +34,32 @@ import type {
   DeskTokenResponse,
 } from "../types";
 
+/**
+ * Admin can hand the tablet a one-click sign-in link. Credentials live in the
+ * URL fragment (never sent to the server) and are removed from the address bar
+ * as soon as the page reads them.
+ */
+function readDeskLink(): { deviceId: string; secret: string } | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.location.hash.replace(/^#/, "");
+  if (!raw) return null;
+  const params = new URLSearchParams(raw);
+  const deviceId = (params.get("device") ?? "").trim();
+  const secret = (params.get("secret") ?? "").trim();
+  if (!deviceId || !secret) return null;
+  return { deviceId, secret };
+}
+
 export function DeskPage() {
-  const [session, setSession] = useState<DeskSession | null>(() => getDeskSession());
-  const [deviceId, setDeviceId] = useState("");
-  const [secret, setSecret] = useState("");
+  const [link] = useState(readDeskLink);
+  const autoLogin = useRef(Boolean(link));
+  const [session, setSession] = useState<DeskSession | null>(() =>
+    link ? null : getDeskSession(),
+  );
+  const [deviceId, setDeviceId] = useState(link?.deviceId ?? "");
+  const [secret, setSecret] = useState(link?.secret ?? "");
   const [loginBusy, setLoginBusy] = useState(false);
+  const [showSecret, setShowSecret] = useState(false);
   const [error, setError] = useState("");
   const [loginError, setLoginError] = useState("");
   const [feed, setFeed] = useState<DeskFeedResponse | null>(null);
@@ -80,7 +101,7 @@ export function DeskPage() {
       if (err instanceof ApiError && err.status === 401) {
         clearDeskSession();
         setSession(null);
-        setLoginError("This desk session expired. Sign in again.");
+        setLoginError(err.message || "This desk session ended. Sign in again.");
         return;
       }
       setError(err instanceof ApiError ? err.message : "Could not load the desk screen.");
@@ -121,7 +142,7 @@ export function DeskPage() {
       if (err instanceof ApiError && err.status === 401) {
         clearDeskSession();
         setSession(null);
-        setLoginError("This desk session expired. Sign in again.");
+        setLoginError(err.message || "This desk session ended. Sign in again.");
         return;
       }
       setBoardError(err instanceof ApiError ? err.message : "Could not load the board.");
@@ -134,14 +155,18 @@ export function DeskPage() {
     if (tab === "board") void loadBoard();
   }, [tab, loadBoard]);
 
-  const login = async () => {
+  const login = useCallback(async () => {
     setLoginBusy(true);
     setLoginError("");
     try {
       const response = await api<DeskLoginResponse>("/desk/login", {
         method: "POST",
         auth: false,
-        body: { deviceId: deviceId.trim(), secret: secret.trim() },
+        body: {
+          // Secrets are base64url. Strip stray spaces/newlines from pasted text.
+          deviceId: deviceId.replace(/\s+/g, ""),
+          secret: secret.replace(/\s+/g, ""),
+        },
       });
       setDeskSession(response);
       setSession(response);
@@ -151,7 +176,24 @@ export function DeskPage() {
     } finally {
       setLoginBusy(false);
     }
-  };
+  }, [deviceId, secret]);
+
+  // A provisioning link signs this tablet in automatically, then the
+  // one-time secret is dropped from the address bar.
+  useEffect(() => {
+    if (!autoLogin.current) return;
+    autoLogin.current = false;
+    if (window.location.hash) {
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${window.location.search}`,
+      );
+    }
+    // A provisioning link replaces whatever device this browser used before.
+    clearDeskSession();
+    void login();
+  }, [login]);
 
   const signOut = () => {
     clearDeskSession();
@@ -236,12 +278,25 @@ export function DeskPage() {
               />
             </Field>
             <Field label="Device secret" required>
-              <TextInput
-                type="password"
-                value={secret}
-                onChange={(event) => setSecret(event.target.value)}
-                placeholder="Paste the one-time secret"
-              />
+              <div className="relative">
+                <TextInput
+                  type={showSecret ? "text" : "password"}
+                  value={secret}
+                  onChange={(event) => setSecret(event.target.value)}
+                  placeholder="Paste the one-time secret"
+                  className="pr-10"
+                  autoComplete="off"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSecret((visible) => !visible)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1"
+                  style={{ color: tokens.muted }}
+                  aria-label={showSecret ? "Hide device secret" : "Show device secret"}
+                >
+                  {showSecret ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
             </Field>
             <Button
               variant="primary"
