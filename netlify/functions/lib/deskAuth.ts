@@ -1,4 +1,4 @@
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { one } from "./db.js";
 import { deskTokenSecret } from "./env.js";
@@ -42,14 +42,23 @@ export function verifyDeviceSecret(secret: string, stored: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export async function issueDeskSession(deviceId: string): Promise<string> {
-  return new SignJWT({})
+/** Ties a session to the current secret, so rotating it revokes old sessions. */
+function secretFingerprint(secretHash: string): string {
+  return createHash("sha256").update(secretHash).digest("base64url").slice(0, 22);
+}
+
+export async function issueDeskSession(
+  deviceId: string,
+  secretHash: string,
+): Promise<string> {
+  return new SignJWT({ sh: secretFingerprint(secretHash) })
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(deviceId)
     .setIssuer("locum-sync-desk")
     .setAudience("locum-sync-desk")
     .setIssuedAt()
-    .setExpirationTime("12h")
+    // No expiry: a front desk stays signed in until someone signs out, the
+    // secret is rotated, or the device is disabled.
     .sign(signingKey());
 }
 
@@ -64,13 +73,16 @@ export async function requireDeskSession(req: Request): Promise<DeskSession> {
   }
 
   let deviceId: string;
+  let fingerprint: string;
   try {
     const { payload } = await jwtVerify(token, signingKey(), {
       issuer: "locum-sync-desk",
       audience: "locum-sync-desk",
     });
     if (!payload.sub) throw new Error("missing subject");
+    if (typeof payload.sh !== "string") throw new Error("missing secret fingerprint");
     deviceId = payload.sub;
+    fingerprint = payload.sh;
   } catch {
     throw new HttpError(401, "Desk device session expired.", "DESK_UNAUTHENTICATED");
   }
@@ -82,6 +94,13 @@ export async function requireDeskSession(req: Request): Promise<DeskSession> {
   );
   if (!row || !row.active) {
     throw new HttpError(401, "This desk device is no longer active.", "DESK_UNAUTHENTICATED");
+  }
+  if (row.secret_hash && fingerprint !== secretFingerprint(row.secret_hash)) {
+    throw new HttpError(
+      401,
+      "The desk device secret changed. Sign in again with the new secret.",
+      "DESK_UNAUTHENTICATED",
+    );
   }
 
   return {
