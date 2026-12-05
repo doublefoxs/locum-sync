@@ -12,11 +12,14 @@ import { loadBoard } from "../lib/board.js";
 import { monthBounds } from "../lib/time.js";
 import { isLaunchRoster } from "../lib/env.js";
 
-const uuid = z.string().regex(/^[0-9a-f-]{36}$/i, "Invalid id");
+const uuid = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f-]{36}$/i, "Invalid id");
 
 const loginSchema = z.object({
   deviceId: uuid,
-  secret: z.string().min(6, "Enter the desk device secret."),
+  secret: z.string().trim().min(6, "Enter the desk device secret."),
 });
 
 type DeskDeviceRow = {
@@ -29,18 +32,39 @@ type DeskDeviceRow = {
 
 export async function deskLogin(req: Request): Promise<Response> {
   const body = parseBody(loginSchema, await readJson(req));
+  // Secrets are base64url, so any whitespace came from a copy/paste.
+  const deviceId = body.deviceId.replace(/\s+/g, "");
+  const secret = body.secret.replace(/\s+/g, "");
   const device = await one<DeskDeviceRow>(
     `select id, hospital_id, name, secret_hash, active
      from desk_devices where id = $1`,
-    [body.deviceId],
+    [deviceId],
   );
-  if (!device || !device.active || !verifyDeviceSecret(body.secret, device.secret_hash)) {
-    throw new HttpError(401, "Desk device credentials are not valid.", "DESK_LOGIN_FAILED");
+  if (!device) {
+    throw new HttpError(
+      401,
+      "No desk device matches that ID. Copy the Device ID from Admin → Desk devices.",
+      "DESK_LOGIN_FAILED",
+    );
+  }
+  if (!device.active) {
+    throw new HttpError(
+      403,
+      "This desk device is disabled. Ask an admin to enable it in Admin → Desk devices.",
+      "DESK_DEVICE_DISABLED",
+    );
+  }
+  if (!verifyDeviceSecret(secret, device.secret_hash)) {
+    throw new HttpError(
+      401,
+      "That device secret is not correct. Copy the one-time secret exactly, or use Rotate secret to set a new one.",
+      "DESK_LOGIN_FAILED",
+    );
   }
   await one("update desk_devices set last_seen_at = now() where id = $1", [device.id]);
 
   return json({
-    token: await issueDeskSession(device.id),
+    token: await issueDeskSession(device.id, device.secret_hash),
     device: {
       id: device.id,
       name: device.name,
