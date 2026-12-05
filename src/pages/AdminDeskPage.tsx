@@ -81,7 +81,11 @@ export function AdminDeskPage() {
   };
 
   const rotate = async (device: DeskDevice) => {
-    if (!window.confirm(`Rotate the secret for ${device.name}? The old secret will stop working.`)) {
+    if (
+      !window.confirm(
+        `Rotate the secret for ${device.name}? The old secret will stop working, and any tablet signed in with it will be signed out.`,
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -284,6 +288,28 @@ export function AdminDeskPage() {
               </div>
               <Button size="sm" variant="ghost" icon={<Copy size={13} />} onClick={() => void copy("secret", secret.value)}>
                 {copied === "secret" ? "Copied" : "Copy secret"}
+              </Button>
+            </div>
+            <div>
+              <div className="text-xs font-semibold" style={{ color: tokens.muted }}>
+                Easiest setup
+              </div>
+              <p className="mt-1 text-[11px]" style={{ color: tokens.muted }}>
+                Copy this link, then open it on the front-desk tablet. It signs the device in
+                automatically and removes the secret from the address bar.
+              </p>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Copy size={13} />}
+                onClick={() =>
+                  void copy(
+                    "signin-link",
+                    `${window.location.origin}/desk#device=${encodeURIComponent(secret.device.id)}&secret=${encodeURIComponent(secret.value)}`,
+                  )
+                }
+              >
+                {copied === "signin-link" ? "Copied" : "Copy sign-in link"}
               </Button>
             </div>
             <Button variant="primary" onClick={() => setSecret(null)}>
