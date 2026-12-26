@@ -148,7 +148,9 @@ export async function deskBoard(req: Request): Promise<Response> {
     roster,
   });
 
-  // Desk is read-only: no management actions.
+  // Desk is read-only: no management actions. Draft shifts are not live yet,
+  // so the front desk must never see them either.
+  board.slots = board.slots.filter((slot) => !slot.isDraft);
   board.canManage = false;
   board.me = { staffId: "" };
 

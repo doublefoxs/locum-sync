@@ -195,6 +195,13 @@ export async function createOffRosterAssignment(
   if (slot.cancelled_at) {
     throw new HttpError(409, "This shift has been cancelled.", "SLOT_CANCELLED");
   }
+  if (slot.is_draft) {
+    throw new HttpError(
+      409,
+      "Publish this shift before adding a doctor.",
+      "SLOT_DRAFT",
+    );
+  }
 
   const body = parseBody(offRosterSchema, await readJson(req));
   const email = cleanEmail(body.email);
