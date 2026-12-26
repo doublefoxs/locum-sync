@@ -24,10 +24,13 @@ import {
 import {
   bulkClaim,
   bulkCreateSlots,
+  bulkRemoveSlots,
+  bulkRestoreSlots,
   bulkVacateSlots,
   claimSlot,
   createSlot,
   deleteSlot,
+  publishSlots,
   updateSeats,
   updateSlot,
 } from "../routes/slots.js";
@@ -63,6 +66,7 @@ import {
 } from "../routes/adminDeskDevices.js";
 import {
   bulkUpdatePayments,
+  exportAccountabilityShifts,
   exportFinanceShifts,
   getFinanceShifts,
   updatePayment,
@@ -154,6 +158,9 @@ add("DELETE", "/units/:id", (req, ctx) => deleteUnit(req, ctx.params.id));
 add("POST", "/slots", createSlot);
 add("POST", "/slots/bulk", bulkCreateSlots);
 add("POST", "/slots/vacate", bulkVacateSlots);
+add("POST", "/slots/bulk-remove", bulkRemoveSlots);
+add("POST", "/slots/restore", bulkRestoreSlots);
+add("POST", "/slots/publish", publishSlots);
 add("PATCH", "/slots/:id", (req, ctx) => updateSlot(req, ctx.params.id));
 add("DELETE", "/slots/:id", (req, ctx) => deleteSlot(req, ctx.params.id));
 add("POST", "/slots/:id/seats", (req, ctx) =>
@@ -221,6 +228,9 @@ add("GET", "/finance/shifts", (req, ctx) =>
 );
 add("GET", "/finance/export", (req, ctx) =>
   exportFinanceShifts(req, ctx.url),
+);
+add("GET", "/finance/accountability-export", (req, ctx) =>
+  exportAccountabilityShifts(req, ctx.url),
 );
 add("PATCH", "/payments/:id", (req, ctx) =>
   updatePayment(req, ctx.params.id),
