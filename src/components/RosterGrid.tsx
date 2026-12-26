@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
@@ -18,12 +19,20 @@ import {
   Minus,
   Pencil,
   Plus,
+  RotateCcw,
   Trash2,
   X,
   Zap,
 } from "lucide-react";
 import { dateLabel, isDateKey, naira, shortName } from "../lib/format";
-import { boardColumnWidths, canSelectCell, cellDate } from "../lib/grid";
+import {
+  boardColumnWidths,
+  boardFilterCounts,
+  canSelectCell,
+  cellDate,
+  matchesBoardFilter,
+  type BoardStatusFilter,
+} from "../lib/grid";
 import { tokens } from "../lib/tokens";
 import type { BoardSlot, BoardUnit } from "../types";
 import { Button, EmptyState, Modal } from "./ui";
@@ -32,6 +41,96 @@ import { Button, EmptyState, Modal } from "./ui";
 const HOLD_MS = 450;
 /** Pointer travel allowed before a hold is treated as a scroll instead. */
 const HOLD_MOVE_TOLERANCE = 10;
+
+const STATUS_FILTERS: { value: BoardStatusFilter; label: string; adminOnly?: boolean }[] = [
+  { value: "all", label: "All" },
+  { value: "draft", label: "Drafts", adminOnly: true },
+  { value: "need_cover", label: "Need cover" },
+  { value: "taken", label: "Taken" },
+  { value: "targeted", label: "Targeted", adminOnly: true },
+  { value: "needs_reconfirm", label: "Needs reconfirm" },
+  { value: "manual", label: "Added manually", adminOnly: true },
+];
+
+const STATUS_FILTER_STYLES: Record<
+  BoardStatusFilter,
+  { active: CSSProperties; dot: CSSProperties | null }
+> = {
+  all: {
+    active: {
+      background: tokens.ink,
+      color: "#fff",
+      border: `1px solid ${tokens.ink}`,
+    },
+    dot: null,
+  },
+  draft: {
+    active: {
+      background: tokens.bg,
+      color: tokens.ink,
+      border: `1px solid ${tokens.muted}`,
+    },
+    dot: {
+      width: 8,
+      height: 8,
+      borderRadius: 999,
+      border: `1.5px dashed ${tokens.muted}`,
+      display: "inline-block",
+    },
+  },
+  need_cover: {
+    active: {
+      background: tokens.amberTint,
+      color: tokens.amberInk,
+      border: `1px solid ${tokens.amber}`,
+    },
+    dot: {
+      width: 8,
+      height: 8,
+      borderRadius: 999,
+      background: tokens.amber,
+      display: "inline-block",
+    },
+  },
+  taken: {
+    active: {
+      background: tokens.primaryTint,
+      color: tokens.primary,
+      border: `1px solid ${tokens.primary}`,
+    },
+    dot: {
+      width: 8,
+      height: 8,
+      borderRadius: 999,
+      background: tokens.primary,
+      display: "inline-block",
+    },
+  },
+  targeted: {
+    active: {
+      background: tokens.amberTint,
+      color: tokens.amberInk,
+      border: `1px solid ${tokens.amber}`,
+    },
+    dot: null,
+  },
+  needs_reconfirm: {
+    active: {
+      background: tokens.amberTint,
+      color: tokens.amberInk,
+      border: `1px solid ${tokens.amberBorder}`,
+    },
+    dot: null,
+  },
+  manual: {
+    active: {
+      background: tokens.blueTint,
+      color: tokens.blue,
+      border: `1px solid ${tokens.blue}`,
+    },
+    dot: null,
+  },
+};
 
 type Cell = {
   unit: BoardUnit;
@@ -49,11 +148,22 @@ type RosterGridProps = {
   onSlotRemove?: (slot: BoardSlot) => void;
   onEditUnit?: (unit: BoardUnit) => void;
   onRemoveUnit?: (unit: BoardUnit) => void;
-  onBulkMark?: (cells: { unitId: string; date: string }[]) => Promise<void> | void;
+  onBulkMark?: (
+    cells: { unitId: string; date: string }[],
+    options?: { audience?: "all" | "selected"; targetStaffIds?: string[] },
+  ) => Promise<void> | void;
   onBulkVacate?: (slotIds: string[]) => Promise<void> | void;
+  onBulkRemove?: (slotIds: string[]) => Promise<void> | void;
+  onBulkRestore?: (slotIds: string[]) => Promise<void> | void;
+  onBulkPublish?: (
+    slotIds: string[],
+    audience: "all" | "selected",
+    targetStaffIds?: string[],
+  ) => Promise<void> | void;
   onBulkClaim?: (slotIds: string[]) => Promise<void> | void;
   onReorderUnits?: (unitIds: string[]) => Promise<void> | void;
   onAddUnit?: () => void;
+  members?: { staffId: string; fullName: string }[];
   busy?: boolean;
   readOnly?: boolean;
   showPay?: boolean;
@@ -81,9 +191,13 @@ export function RosterGrid({
   onRemoveUnit,
   onBulkMark,
   onBulkVacate,
+  onBulkRemove,
+  onBulkRestore,
+  onBulkPublish,
   onBulkClaim,
   onReorderUnits,
   onAddUnit,
+  members = [],
   busy,
   readOnly = false,
   showPay = true,
@@ -142,10 +256,32 @@ export function RosterGrid({
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectMode, setSelectMode] = useState(false);
-  const [pending, setPending] = useState<"create" | "vacate" | "claim" | null>(
-    null,
-  );
-  const [bulkBusy, setBulkBusy] = useState(false);
+  // Admin board filter: show only drafts, shifts needing cover, or shifts that
+  // are fully taken. The staff/desk boards ignore it.
+  const [statusFilter, setStatusFilter] = useState<BoardStatusFilter>("all");
+  const [pending, setPending] = useState<
+    "create" | "vacate" | "remove" | "claim" | null
+  >(null);
+  const [bulkAction, setBulkAction] = useState<"primary" | "draft" | null>(null);
+  const bulkBusy = bulkAction !== null;
+  // Audience for bulk-adding empty cells: drafts, or publish straight away to
+  // everyone / selected doctors first.
+  const [bulkAudience, setBulkAudience] = useState<"all" | "selected">("all");
+  const [bulkTargetIds, setBulkTargetIds] = useState<string[]>([]);
+  // Slots from the latest bulk "make vacant" that can still be put back.
+  const [undoVacate, setUndoVacate] = useState<{
+    slotIds: string[];
+    count: number;
+  } | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  // Publish dialog: draft shifts to an audience, or live targeted shifts to all.
+  const [publishPrompt, setPublishPrompt] = useState<{
+    mode: "draft" | "open-all";
+    slotIds: string[];
+  } | null>(null);
+  const [publishAudience, setPublishAudience] = useState<"all" | "selected">("all");
+  const [publishTargetIds, setPublishTargetIds] = useState<string[]>([]);
+  const [publishBusy, setPublishBusy] = useState(false);
   const draggingRef = useRef(false);
   const headerScrollRef = useRef<HTMLDivElement>(null);
 
@@ -182,8 +318,12 @@ export function RosterGrid({
   );
 
   useEffect(() => {
-    // Never carry a selection across months or between admin/staff boards.
+    // Never carry a selection, filter, dialog or undo offer across months or
+    // between admin/staff boards.
     setSelected(new Set());
+    setStatusFilter("all");
+    setPending(null);
+    setUndoVacate(null);
     draggingRef.current = false;
     cancelHold();
   }, [month, role, cancelHold]);
@@ -199,10 +339,27 @@ export function RosterGrid({
     [pickSlot],
   );
 
+  const canFilterStatus = !readOnly;
+  const statusFilterOptions = STATUS_FILTERS.filter(
+    (option) => role === "admin" || !option.adminOnly,
+  );
+  const activeStatusFilter: BoardStatusFilter =
+    canFilterStatus &&
+    statusFilterOptions.some((option) => option.value === statusFilter)
+      ? statusFilter
+      : "all";
+  const filterCounts = useMemo(() => boardFilterCounts(slots), [slots]);
+  // Hidden cells stay in the grid shape but are completely inert: they are not
+  // empty cells, so an admin cannot add a shift on top of a filtered-out one.
+  const matchesFilter = (cell: Cell): boolean =>
+    matchesBoardFilter(cell.slot, activeStatusFilter);
+
   const eligible = (cell: Cell): boolean => {
+    if (!matchesFilter(cell)) return false;
     if (role === "admin") return true;
     const slot = cell.slot;
     if (!slot) return false;
+    if (slot.isDraft) return false;
     if (slot.payNgn <= 0) return false;
     if (slot.myAssignmentId) return false;
     if (slot.overlapsMine) return false;
@@ -211,13 +368,16 @@ export function RosterGrid({
   };
 
   // Anything a staff member can open: a shift to claim, or their own shift to
-  // look at and release. Admins can open every cell.
-  const openable = (cell: Cell): boolean =>
-    !readOnly &&
-    (role === "admin" || Boolean(cell.slot?.myAssignmentId) || eligible(cell));
+  // look at and release. Admins can open every matching cell.
+  const openable = (cell: Cell): boolean => {
+    if (readOnly || !matchesFilter(cell)) return false;
+    return (
+      role === "admin" || Boolean(cell.slot?.myAssignmentId) || eligible(cell)
+    );
+  };
 
-  // One shift per date: rows are days, and two units on the same day usually
-  // overlap in time, so only one cell per row can ever be part of a selection.
+  // Doctors pick one shift per date because two units on the same day usually
+  // overlap in time. Admins can select freely across both rows and columns.
   const rowTaken = (date: string): boolean => {
     for (const key of selected) {
       if (cellDate(key) === date) return true;
@@ -229,11 +389,14 @@ export function RosterGrid({
     canSelectCell(
       { unitId: cell.unit.id, date: cell.date },
       selected,
-      role === "admin" ? true : eligible(cell),
+      eligible(cell),
+      role === "admin",
     );
 
-  // Touch devices require a hold to open a shift; computers keep single click.
-  const staffMustHold = role === "staff" && touchDevice && !readOnly;
+  // Touch devices require a press-and-hold to open a cell; computers keep
+  // single click. This applies to doctors and admins alike so a stray tap on a
+  // phone never opens an editor or claim dialog.
+  const holdToOpen = touchDevice && !readOnly;
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
@@ -283,8 +446,8 @@ export function RosterGrid({
 
     if (!openable(cell)) return;
 
-    if (staffMustHold) {
-      // Staff on a touch device press and hold — a bare tap must not open
+    if (holdToOpen) {
+      // On a touch device press and hold to open — a bare tap must not open
       // anything. On a computer the old single click still applies.
       cancelHold();
       holdOriginRef.current = { x: event.clientX, y: event.clientY };
@@ -322,6 +485,15 @@ export function RosterGrid({
   const clearSelection = () => {
     setSelected(new Set());
     draggingRef.current = false;
+  };
+
+  const applyStatusFilter = (next: BoardStatusFilter) => {
+    if (next === statusFilter) return;
+    setStatusFilter(next);
+    // Cells hidden by the filter must never stay selected or be acted on.
+    clearSelection();
+    setPending(null);
+    cancelHold();
   };
 
   const toggleSelectMode = () => {
@@ -391,33 +563,150 @@ export function RosterGrid({
     return result;
   }, [selected, units, cellFor]);
 
-  const vacantCells = selectedCells.filter(
-    (cell) => cell.slot && cell.slot.taken > 0,
-  );
+  // Group actions depend on what kind of cell is selected. Covered shifts can
+  // be made vacant, open shifts removed from the board, and cells with no
+  // shift can get shifts added. Mixing kinds disables group actions so an
+  // unintended cell never gets swept into a bulk change.
+  const draftCells = selectedCells.filter((cell) => Boolean(cell.slot?.isDraft));
   const emptyCells = selectedCells.filter((cell) => !cell.slot);
+  const openCells = selectedCells.filter(
+    (cell) => cell.slot && !cell.slot.isDraft && cell.slot.taken === 0,
+  );
+  const coveredCells = selectedCells.filter(
+    (cell) => cell.slot && !cell.slot.isDraft && cell.slot.taken > 0,
+  );
+  // Live shifts that are currently limited to selected doctors.
+  const targetedCells = [...openCells, ...coveredCells].filter(
+    (cell) => cell.slot?.visibility === "targeted",
+  );
   const claimCells = selectedCells.filter(
     (cell) => cell.slot && eligible(cell),
   );
-  const releasedSeats = vacantCells.reduce(
+  const releasedSeats = coveredCells.reduce(
     (sum, cell) => sum + (cell.slot?.taken ?? 0),
     0,
   );
+  const selectionKinds =
+    Number(draftCells.length > 0) +
+    Number(emptyCells.length > 0) +
+    Number(openCells.length > 0) +
+    Number(coveredCells.length > 0);
+  const selectionIsMixed = selectionKinds > 1;
 
-  const confirmPending = async () => {
-    if (!pending) return;
-    setBulkBusy(true);
+  const openPublishDrafts = (slotIds?: string[]) => {
+    const ids = slotIds ?? draftCells.map((cell) => (cell.slot as BoardSlot).id);
+    if (!onBulkPublish || ids.length === 0) return;
+    setPublishAudience("all");
+    setPublishTargetIds([]);
+    setPublishPrompt({ mode: "draft", slotIds: ids });
+  };
+
+  const openTargetedToAll = () => {
+    if (!onBulkPublish || targetedCells.length === 0) return;
+    setPublishPrompt({
+      mode: "open-all",
+      slotIds: targetedCells.map((cell) => (cell.slot as BoardSlot).id),
+    });
+  };
+
+  const togglePublishTarget = (staffId: string) => {
+    setPublishTargetIds((current) =>
+      current.includes(staffId)
+        ? current.filter((id) => id !== staffId)
+        : [...current, staffId],
+    );
+  };
+
+  const openCreatePending = () => {
+    setBulkAudience("all");
+    setBulkTargetIds([]);
+    setPending("create");
+  };
+
+  const toggleBulkTarget = (staffId: string) => {
+    setBulkTargetIds((current) =>
+      current.includes(staffId)
+        ? current.filter((id) => id !== staffId)
+        : [...current, staffId],
+    );
+  };
+
+  const bulkCreatePublishLabel =
+    bulkAudience === "selected" && bulkTargetIds.length > 0
+      ? `Publish to ${bulkTargetIds.length} ${
+          bulkTargetIds.length === 1 ? "doctor" : "doctors"
+        }`
+      : `Publish ${emptyCells.length} ${
+          emptyCells.length === 1 ? "shift" : "shifts"
+        }`;
+
+  const confirmPublish = async () => {
+    if (!publishPrompt || !onBulkPublish) return;
+    if (
+      publishPrompt.mode === "draft" &&
+      publishAudience === "selected" &&
+      publishTargetIds.length === 0
+    ) {
+      return;
+    }
+    setPublishBusy(true);
+    try {
+      if (publishPrompt.mode === "open-all") {
+        await onBulkPublish(publishPrompt.slotIds, "all");
+      } else {
+        await onBulkPublish(
+          publishPrompt.slotIds,
+          publishAudience,
+          publishAudience === "selected" ? publishTargetIds : undefined,
+        );
+      }
+      setPublishPrompt(null);
+      setPublishTargetIds([]);
+      clearSelection();
+    } catch {
+      // Close so the page-level error banner is visible; keep the selection so
+      // the admin can retry without rebuilding it.
+      setPublishPrompt(null);
+    } finally {
+      setPublishBusy(false);
+    }
+  };
+
+  const confirmPending = async (
+    action: "default" | "draft" | "publish" = "default",
+  ) => {
+    if (!pending || selectionIsMixed) return;
+    setBulkAction(action === "draft" ? "draft" : "primary");
     try {
       if (pending === "vacate") {
-        await onBulkVacate?.(
-          vacantCells.map((cell) => (cell.slot as BoardSlot).id),
+        const slotIds = coveredCells.map((cell) => (cell.slot as BoardSlot).id);
+        await onBulkVacate?.(slotIds);
+        // Offer a short-lived undo so doctors can be put straight back.
+        if (onBulkRestore) {
+          setUndoVacate({ slotIds, count: slotIds.length });
+        }
+      } else if (pending === "remove") {
+        await onBulkRemove?.(
+          openCells.map((cell) => (cell.slot as BoardSlot).id),
         );
+        setUndoVacate(null);
       } else if (pending === "create") {
+        // "draft" creates hidden drafts; "publish" creates them already live
+        // for everyone or for the chosen doctors first.
         await onBulkMark?.(
           emptyCells.map((cell) => ({
             unitId: cell.unit.id,
             date: cell.date,
           })),
+          action === "publish"
+            ? {
+                audience: bulkAudience,
+                targetStaffIds:
+                  bulkAudience === "selected" ? bulkTargetIds : undefined,
+              }
+            : undefined,
         );
+        setUndoVacate(null);
       } else {
         await onBulkClaim?.(
           claimCells.map((cell) => (cell.slot as BoardSlot).id),
@@ -430,7 +719,20 @@ export function RosterGrid({
       // selection so the admin can retry without rebuilding it.
       setPending(null);
     } finally {
-      setBulkBusy(false);
+      setBulkAction(null);
+    }
+  };
+
+  const restoreDoctors = async () => {
+    if (!undoVacate || !onBulkRestore) return;
+    setRestoreBusy(true);
+    try {
+      await onBulkRestore(undoVacate.slotIds);
+      setUndoVacate(null);
+    } catch {
+      // Keep the restore button available so the admin can try again.
+    } finally {
+      setRestoreBusy(false);
     }
   };
 
@@ -444,6 +746,19 @@ export function RosterGrid({
         label: role === "admin" ? "\u2014" : "",
         cursor: role === "admin" ? "pointer" : "default",
         icon: null as ReactNode,
+      };
+    }
+
+    // Drafts are admin-only and not claimable yet; they stand out with a
+    // dashed border so admins can tell planned shifts from published ones.
+    if (slot.isDraft) {
+      return {
+        bg: tokens.bg,
+        border: tokens.border,
+        color: tokens.muted,
+        label: "Draft",
+        cursor: readOnly ? "default" : "pointer",
+        icon: <Pencil size={11} />,
       };
     }
 
@@ -554,6 +869,8 @@ export function RosterGrid({
       icon: targeted ? <Zap size={11} /> : null,
     };
   };
+
+  const draftCount = slots.filter((slot) => slot.isDraft).length;
 
   if (units.length === 0) {
     return (
@@ -755,6 +1072,79 @@ export function RosterGrid({
 
   return (
     <>
+      {role === "admin" && !readOnly && draftCount > 0 ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+          style={{
+            background: tokens.bg,
+            border: `1px dashed ${tokens.muted}`,
+          }}
+        >
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: tokens.ink }}>
+              <Pencil size={13} color={tokens.muted} />
+              {draftCount} draft {draftCount === 1 ? "shift" : "shifts"} on this
+              board — doctors can&apos;t see {draftCount === 1 ? "it" : "them"} yet.
+            </span>
+            <span className="text-[11px]" style={{ color: tokens.muted }}>
+              Publish to everyone straight away, or choose selected doctors for
+              early access first.
+            </span>
+          </div>
+          {onBulkPublish ? (
+            <Button
+              size="sm"
+              variant="amber"
+              icon={<Zap size={13} />}
+              onClick={() =>
+                openPublishDrafts(
+                  slots
+                    .filter((slot) => slot.isDraft)
+                    .map((slot) => slot.id),
+                )
+              }
+            >
+              Publish {draftCount} {draftCount === 1 ? "draft" : "drafts"}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {undoVacate && role === "admin" && !readOnly ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+          style={{
+            background: tokens.primaryTint,
+            border: `1px solid ${tokens.primary}`,
+          }}
+        >
+          <span className="text-xs font-semibold" style={{ color: tokens.ink }}>
+            {undoVacate.count} {undoVacate.count === 1 ? "shift" : "shifts"} made
+            vacant.
+          </span>
+          <div className="flex items-center gap-1.5">
+            {onBulkRestore ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<RotateCcw size={13} />}
+                loading={restoreBusy}
+                onClick={() => void restoreDoctors()}
+              >
+                Restore doctors
+              </Button>
+            ) : null}
+            <button
+              type="button"
+              title="Dismiss"
+              onClick={() => setUndoVacate(null)}
+              className="rounded p-1"
+              style={{ color: tokens.muted }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      ) : null}
       {selectMode && selected.size > 0 ? (
         <div
           className="fixed left-1/2 top-3 z-50 w-[calc(100%-1.5rem)] max-w-2xl -translate-x-1/2 rounded-xl px-4 py-3 shadow-lg"
@@ -772,34 +1162,74 @@ export function RosterGrid({
                 <X size={13} /> Clear
               </button>
               {role === "admin" ? (
-                <>
-                  {vacantCells.length > 0 ? (
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      icon={<X size={13} />}
-                      onClick={() => setPending("vacate")}
-                    >
-                      Make {vacantCells.length} vacant
-                    </Button>
-                  ) : null}
-                  {emptyCells.length > 0 ? (
-                    <Button
-                      size="sm"
-                      variant="amber"
-                      icon={<Plus size={13} />}
-                      onClick={() => setPending("create")}
-                    >
-                      Add {emptyCells.length}{" "}
-                      {emptyCells.length === 1 ? "shift" : "shifts"}
-                    </Button>
-                  ) : null}
-                  {vacantCells.length === 0 && emptyCells.length === 0 ? (
+                selectionIsMixed ? (
+                  <span className="max-w-[16rem] text-right text-[11px] font-semibold text-white/70 sm:max-w-none">
+                    Mixed selection — pick only covered shifts, shifts needing
+                    cover, drafts, or empty cells.
+                  </span>
+                ) : draftCells.length > 0 ? (
+                  <>
                     <span className="text-[11px] font-semibold text-white/70">
-                      Already vacant
+                      Drafts are hidden from doctors.
                     </span>
-                  ) : null}
-                </>
+                    {onBulkPublish ? (
+                      <Button
+                        size="sm"
+                        variant="amber"
+                        icon={<Zap size={13} />}
+                        onClick={() => openPublishDrafts()}
+                      >
+                        Publish {draftCells.length}{" "}
+                        {draftCells.length === 1 ? "draft" : "drafts"}
+                      </Button>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    {targetedCells.length > 0 && onBulkPublish ? (
+                      <Button
+                        size="sm"
+                        variant="amber"
+                        icon={<Zap size={13} />}
+                        onClick={openTargetedToAll}
+                      >
+                        Open {targetedCells.length} to all
+                      </Button>
+                    ) : null}
+                    {coveredCells.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        icon={<X size={13} />}
+                        onClick={() => setPending("vacate")}
+                      >
+                        Make {coveredCells.length} vacant
+                      </Button>
+                    ) : null}
+                    {openCells.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        icon={<Trash2 size={13} />}
+                        onClick={() => setPending("remove")}
+                      >
+                        Remove {openCells.length}{" "}
+                        {openCells.length === 1 ? "shift" : "shifts"}
+                      </Button>
+                    ) : null}
+                    {emptyCells.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="amber"
+                        icon={<Plus size={13} />}
+                        onClick={openCreatePending}
+                      >
+                        Add {emptyCells.length}{" "}
+                        {emptyCells.length === 1 ? "shift" : "shifts"}
+                      </Button>
+                    ) : null}
+                  </>
+                )
               ) : (
                 <Button
                   size="sm"
@@ -833,13 +1263,15 @@ export function RosterGrid({
           <div className="text-[11px] text-white/70">
             {readOnly
               ? "View shifts and vacancies for the selected month."
-              : role === "admin"
-                ? selectMode
-                  ? "Tap shifts to select them — one per day. Then make them vacant or add shifts in one go."
-                  : "Tap a shift to edit it. Use Select shifts to make several vacant at once."
-                : selectMode
-                  ? "Tap open shifts to select them — one per day — then claim them together."
-                  : staffMustHold
+              : selectMode
+                ? role === "admin"
+                  ? "Tap any cells to select them — across rows and columns. Then act on them together."
+                  : "Tap open shifts to select them — one per day — then claim them together."
+                : role === "admin"
+                  ? holdToOpen
+                    ? "Press and hold a cell to edit it. Use Select shifts to pick several at once."
+                    : "Click a cell to edit it. Use Select shifts to act on several cells at once."
+                  : holdToOpen
                     ? "Press and hold an open shift to claim it. Use Select to pick several at once."
                     : "Tap an open shift to claim it. Use Select to pick several at once."}
           </div>
@@ -871,6 +1303,60 @@ export function RosterGrid({
           ) : null}
         </div>
       </div>
+
+      {canFilterStatus ? (
+        <div
+          className="flex flex-wrap items-center gap-2 px-4 py-2.5 sm:px-5"
+          style={{
+            background: tokens.bg,
+            borderBottom: `1px solid ${tokens.border}`,
+          }}
+        >
+          <span
+            className="text-[11px] font-semibold"
+            style={{ color: tokens.muted }}
+          >
+            Show
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter board">
+            {statusFilterOptions.map((option) => {
+              const active = activeStatusFilter === option.value;
+              const style = STATUS_FILTER_STYLES[option.value];
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => applyStatusFilter(option.value)}
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors"
+                  style={
+                    active
+                      ? style.active
+                      : {
+                          background: tokens.surface,
+                          color: tokens.muted,
+                          border: `1px solid ${tokens.border}`,
+                        }
+                  }
+                >
+                  {style.dot ? <span aria-hidden style={style.dot} /> : null}
+                  <span>{option.label}</span>
+                  <span style={{ opacity: active ? 0.85 : 0.7 }}>
+                    {filterCounts[option.value]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {activeStatusFilter !== "all" ? (
+            <span className="text-[11px]" style={{ color: tokens.muted }}>
+              {filterCounts[activeStatusFilter] === 0
+                ? "No matching shifts in this month."
+                : "Other cells are dimmed."}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div
         ref={headerScrollRef}
@@ -950,6 +1436,8 @@ export function RosterGrid({
                     const isSelected = selected.has(key);
                     const isHolding = holdingKey === key;
                     const view = visual(cell);
+                    const matches = matchesFilter(cell);
+                    const dimmedByFilter = !matches;
                     return (
                       <td
                         key={key}
@@ -961,14 +1449,15 @@ export function RosterGrid({
                       >
                         <div
                           role="button"
-                          tabIndex={0}
+                          tabIndex={dimmedByFilter ? -1 : 0}
+                          aria-hidden={dimmedByFilter || undefined}
                           onPointerDown={(event) => start(event, cell)}
                           onPointerMove={move}
                           onPointerLeave={cancelHold}
                           onPointerEnter={() => enter(cell)}
                           onContextMenu={(event) => {
                             // Long press must not raise the browser menu.
-                            if (staffMustHold && !selectMode)
+                            if (holdToOpen && !selectMode && !dimmedByFilter)
                               event.preventDefault();
                           }}
                           onKeyDown={(event) => {
@@ -982,24 +1471,26 @@ export function RosterGrid({
                             }
                           }}
                           title={
-                            isHolding
+                            dimmedByFilter
+                              ? "Hidden by the board filter"
+                              : isHolding
                               ? "Keep holding to open this shift"
                               : selectMode && !isSelected && !selectable(cell)
                                 ? rowTaken(cell.date)
                                   ? "One shift per day: you already picked a shift on this day"
                                   : "This shift cannot be selected"
-                                : role === "staff" &&
-                                    cell.slot?.myAssignmentId &&
-                                    !selectMode
-                                  ? staffMustHold
+                                : !selectMode && holdToOpen
+                                  ? role === "staff" &&
+                                    cell.slot?.myAssignmentId
                                     ? "Your shift — press and hold to open it"
-                                    : "Your shift — click to open it"
-                                  : cell.slot?.claimants?.length
-                                    ? cell.slot.claimants
-                                        .map((item) => item.fullName)
-                                        .join(", ")
-                                    : staffMustHold && !selectMode
-                                      ? "Press and hold to open"
+                                    : "Press and hold to open"
+                                  : role === "staff" &&
+                                      cell.slot?.myAssignmentId
+                                    ? "Your shift — click to open it"
+                                    : cell.slot?.claimants?.length
+                                      ? cell.slot.claimants
+                                          .map((item) => item.fullName)
+                                          .join(", ")
                                       : undefined
                           }
                           className="relative flex h-12 select-none items-center justify-center rounded-lg px-1.5 text-center text-[10px] font-bold leading-tight"
@@ -1009,13 +1500,17 @@ export function RosterGrid({
                               ? `0 0 0 2px ${tokens.primary}`
                               : undefined,
                             background: view.bg,
-                            border: `${isSelected ? 2 : 1}px solid ${isSelected ? tokens.selectRing : view.border}`,
+                            border: `${isSelected ? 2 : 1}px ${role === "admin" && cell.slot?.isDraft ? "dashed" : "solid"} ${isSelected ? tokens.selectRing : view.border}`,
                             color: view.color,
-                            opacity:
-                              selectMode && !isSelected && !selectable(cell)
+                            opacity: dimmedByFilter
+                              ? 0.18
+                              : selectMode && !isSelected && !selectable(cell)
                                 ? 0.45
                                 : 1,
-                            cursor: selectMode
+                            filter: dimmedByFilter ? "grayscale(0.35)" : undefined,
+                            cursor: dimmedByFilter
+                              ? "default"
+                              : selectMode
                               ? selectable(cell)
                                 ? "pointer"
                                 : "not-allowed"
@@ -1037,7 +1532,7 @@ export function RosterGrid({
                             />
                           ) : null}
                           <span className="line-clamp-2">{view.label}</span>
-                          {role === "admin" && cell.slot && !selectMode ? (
+                          {role === "admin" && cell.slot && !selectMode && !touchDevice && !dimmedByFilter ? (
                             <>
                               {cell.slot.taken === 0 ? (
                                 <button
@@ -1102,6 +1597,12 @@ export function RosterGrid({
           <span style={{ width: 11, height: 11, background: tokens.mineTint, border: `1px solid ${tokens.mine}`, borderRadius: 3, display: "inline-block" }} />
           Yours
         </span>
+        {role === "admin" ? (
+          <span className="flex items-center gap-1.5">
+            <span style={{ width: 11, height: 11, background: tokens.bg, border: `1px dashed ${tokens.muted}`, borderRadius: 3, display: "inline-block" }} />
+            Draft (admin only)
+          </span>
+        ) : null}
         <span className="flex items-center gap-1.5">
           <Zap size={11} color={tokens.amberInk} fill={tokens.amber} /> Targeted
         </span>
@@ -1114,34 +1615,75 @@ export function RosterGrid({
         title={
           pending === "vacate"
             ? "Make shifts vacant?"
-            : pending === "create"
-              ? "Add shifts?"
-              : "Claim shifts?"
+            : pending === "remove"
+              ? "Remove shifts from needing cover?"
+              : pending === "create"
+                ? "Add shifts?"
+                : "Claim shifts?"
         }
         subtitle={
           pending === "vacate"
-            ? `${vacantCells.length} ${vacantCells.length === 1 ? "shift" : "shifts"} · ${releasedSeats} ${releasedSeats === 1 ? "claim" : "claims"}`
-            : pending === "create"
-              ? `${emptyCells.length} ${emptyCells.length === 1 ? "shift" : "shifts"}`
-              : `${claimCells.length} ${claimCells.length === 1 ? "shift" : "shifts"}`
+            ? `${coveredCells.length} ${coveredCells.length === 1 ? "shift" : "shifts"} · ${releasedSeats} ${releasedSeats === 1 ? "claim" : "claims"}`
+            : pending === "remove"
+              ? `${openCells.length} ${openCells.length === 1 ? "shift" : "shifts"}`
+              : pending === "create"
+                ? `${emptyCells.length} ${emptyCells.length === 1 ? "shift" : "shifts"}`
+                : `${claimCells.length} ${claimCells.length === 1 ? "shift" : "shifts"}`
         }
         footer={
-          <>
-            <Button variant="ghost" onClick={() => setPending(null)}>
-              Cancel
-            </Button>
-            <Button
-              variant={pending === "vacate" ? "danger" : "primary"}
-              loading={bulkBusy}
-              onClick={() => void confirmPending()}
-            >
-              {pending === "vacate"
-                ? "Make vacant"
-                : pending === "create"
-                  ? "Add shifts"
-                  : "Claim shifts"}
-            </Button>
-          </>
+          pending === "create" ? (
+            <>
+              <Button
+                variant="ghost"
+                disabled={bulkBusy}
+                onClick={() => setPending(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="secondary"
+                loading={bulkAction === "draft"}
+                disabled={bulkBusy}
+                onClick={() => void confirmPending("draft")}
+              >
+                Add {emptyCells.length}{" "}
+                {emptyCells.length === 1 ? "draft" : "drafts"}
+              </Button>
+              <Button
+                variant="primary"
+                icon={<Zap size={13} />}
+                loading={bulkAction === "primary"}
+                disabled={
+                  bulkBusy ||
+                  (bulkAudience === "selected" && bulkTargetIds.length === 0)
+                }
+                onClick={() => void confirmPending("publish")}
+              >
+                {bulkCreatePublishLabel}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={() => setPending(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant={
+                  pending === "vacate" || pending === "remove"
+                    ? "danger"
+                    : "primary"
+                }
+                loading={bulkAction === "primary"}
+                onClick={() => void confirmPending()}
+              >
+                {pending === "vacate"
+                  ? "Make vacant"
+                  : pending === "remove"
+                    ? "Remove shifts"
+                    : "Claim shifts"}
+              </Button>
+            </>
+          )
         }
       >
         {pending === "vacate" ? (
@@ -1149,22 +1691,199 @@ export function RosterGrid({
             <p>
               This releases {releasedSeats}{" "}
               {releasedSeats === 1 ? "active claim" : "active claims"} across{" "}
-              {vacantCells.length}{" "}
-              {vacantCells.length === 1 ? "shift" : "shifts"}.
+              {coveredCells.length}{" "}
+              {coveredCells.length === 1 ? "shift" : "shifts"}.
             </p>
             <p>
               Each affected person is notified in the app and by email. The
               shifts reopen for claims immediately.
             </p>
+            <p>
+              Made a mistake? Use <strong>Restore doctors</strong> straight
+              afterwards to put them back.
+            </p>
+          </div>
+        ) : pending === "remove" ? (
+          <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
+            <p>
+              This removes {openCells.length} open{" "}
+              {openCells.length === 1 ? "shift" : "shifts"} that still need
+              someone to cover them.
+            </p>
+            <p>
+              The cells go back to <strong>No shift</strong> and nobody can
+              claim them. Only shifts with nobody currently assigned are
+              affected.
+            </p>
           </div>
         ) : pending === "create" ? (
-          <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
+          <div className="flex flex-col gap-3 text-sm" style={{ color: tokens.muted }}>
             <p>
               This adds {emptyCells.length}{" "}
               {emptyCells.length === 1 ? "shift" : "shifts"} to the selected
-              empty cells.
+              empty cells. Each shift uses its own unit&apos;s default start
+              time, duration and pay.
             </p>
-            <p>Each shift uses its unit&apos;s default start time, duration and pay.</p>
+            <div className="flex flex-col gap-2">
+              <label
+                className="flex cursor-pointer items-start gap-2 rounded-xl p-3"
+                style={{
+                  background:
+                    bulkAudience === "all" ? tokens.primaryTint : tokens.surface,
+                  border: `1px solid ${
+                    bulkAudience === "all" ? tokens.primary : tokens.border
+                  }`,
+                }}
+              >
+                <input
+                  type="radio"
+                  name="bulk-audience"
+                  checked={bulkAudience === "all"}
+                  onChange={() => setBulkAudience("all")}
+                  style={{ marginTop: 2, accentColor: tokens.primary }}
+                />
+                <span className="min-w-0">
+                  <span
+                    className="block text-xs font-extrabold"
+                    style={{ color: tokens.ink }}
+                  >
+                    Publish now to all eligible doctors
+                  </span>
+                  <span className="block text-[11px]" style={{ color: tokens.muted }}>
+                    Every active doctor on this roster can see and claim{" "}
+                    {emptyCells.length === 1 ? "it" : "them"} straight away.
+                    They will be notified.
+                  </span>
+                </span>
+              </label>
+              <label
+                className="flex cursor-pointer items-start gap-2 rounded-xl p-3"
+                style={{
+                  background:
+                    bulkAudience === "selected"
+                      ? tokens.primaryTint
+                      : tokens.surface,
+                  border: `1px solid ${
+                    bulkAudience === "selected" ? tokens.primary : tokens.border
+                  }`,
+                }}
+              >
+                <input
+                  type="radio"
+                  name="bulk-audience"
+                  checked={bulkAudience === "selected"}
+                  onChange={() => setBulkAudience("selected")}
+                  style={{ marginTop: 2, accentColor: tokens.primary }}
+                />
+                <span className="min-w-0">
+                  <span
+                    className="block text-xs font-extrabold"
+                    style={{ color: tokens.ink }}
+                  >
+                    Publish now to selected doctors first (early access)
+                  </span>
+                  <span className="block text-[11px]" style={{ color: tokens.muted }}>
+                    Only the doctors you choose can see and claim{" "}
+                    {emptyCells.length === 1 ? "it" : "them"}. You can open{" "}
+                    {emptyCells.length === 1 ? "it" : "them"} to everyone later.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            {bulkAudience === "selected" ? (
+              <>
+                <div
+                  className="text-[11px] font-bold uppercase tracking-wide"
+                  style={{ color: tokens.muted }}
+                >
+                  Who gets early access?
+                </div>
+                {members.length === 0 ? (
+                  <div
+                    className="rounded-xl p-3 text-xs font-medium"
+                    style={{
+                      background: tokens.bg,
+                      border: `1px solid ${tokens.border}`,
+                    }}
+                  >
+                    No active doctors on this roster yet.
+                  </div>
+                ) : (
+                  <div
+                    className="flex max-h-56 flex-col gap-1 overflow-y-auto rounded-xl p-2"
+                    style={{
+                      background: tokens.surface,
+                      border: `1px solid ${tokens.border}`,
+                    }}
+                  >
+                    {members.map((member) => {
+                      const checked = bulkTargetIds.includes(member.staffId);
+                      return (
+                        <label
+                          key={member.staffId}
+                          className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-semibold"
+                          style={{
+                            color: tokens.ink,
+                            background: checked
+                              ? tokens.primaryTint
+                              : "transparent",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleBulkTarget(member.staffId)}
+                            style={{ accentColor: tokens.primary }}
+                          />
+                          <span className="min-w-0 flex-1 truncate">
+                            {member.fullName}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+                {bulkTargetIds.length > 0 ? (
+                  <div
+                    className="flex items-start gap-1.5 text-xs font-semibold"
+                    style={{ color: tokens.amberInk }}
+                  >
+                    <Zap
+                      size={13}
+                      className="mt-0.5 shrink-0"
+                      color={tokens.amberInk}
+                      fill={tokens.amber}
+                    />
+                    <span>
+                      {bulkTargetIds.length}{" "}
+                      {bulkTargetIds.length === 1 ? "doctor" : "doctors"} will
+                      get early access and be notified in the app.
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className="text-[11px] font-medium"
+                    style={{ color: tokens.muted }}
+                  >
+                    Choose at least one doctor to publish.
+                  </div>
+                )}
+              </>
+            ) : null}
+
+            <div
+              className="text-[11px] font-medium"
+              style={{ color: tokens.muted }}
+            >
+              Not ready to publish? Use{" "}
+              <strong>
+                Add {emptyCells.length}{" "}
+                {emptyCells.length === 1 ? "draft" : "drafts"}
+              </strong>{" "}
+              to keep {emptyCells.length === 1 ? "it" : "them"} hidden from
+              doctors until you publish from the board.
+            </div>
           </div>
         ) : (
           <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
@@ -1180,6 +1899,228 @@ export function RosterGrid({
               All selected shifts are claimed together. If one is no longer
               available, none are claimed.
             </p>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={publishPrompt !== null}
+        onClose={() => {
+          if (!publishBusy) setPublishPrompt(null);
+        }}
+        title={
+          publishPrompt?.mode === "open-all"
+            ? "Open to all doctors?"
+            : `Publish ${publishPrompt?.slotIds.length ?? 0} ${
+                publishPrompt?.slotIds.length === 1 ? "draft shift" : "draft shifts"
+              }?`
+        }
+        subtitle={
+          publishPrompt?.mode === "open-all"
+            ? `${publishPrompt.slotIds.length} ${
+                publishPrompt.slotIds.length === 1 ? "shift" : "shifts"
+              } with early access`
+            : "Drafts are hidden from doctors until you publish them."
+        }
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={publishBusy}
+              onClick={() => setPublishPrompt(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={publishBusy}
+              disabled={
+                publishPrompt?.mode === "draft" &&
+                publishAudience === "selected" &&
+                publishTargetIds.length === 0
+              }
+              onClick={() => void confirmPublish()}
+            >
+              {publishPrompt?.mode === "open-all"
+                ? "Open to all"
+                : publishAudience === "selected"
+                  ? `Publish to ${publishTargetIds.length || "selected"} ${
+                      publishTargetIds.length === 1 ? "doctor" : "doctors"
+                    }`
+                  : "Publish to all doctors"}
+            </Button>
+          </>
+        }
+      >
+        {publishPrompt?.mode === "open-all" ? (
+          <div className="flex flex-col gap-2 text-sm" style={{ color: tokens.muted }}>
+            <p>
+              {publishPrompt.slotIds.length}{" "}
+              {publishPrompt.slotIds.length === 1 ? "shift is" : "shifts are"}{" "}
+              currently limited to the doctors with early access.
+            </p>
+            <p>
+              Opening{" "}
+              {publishPrompt.slotIds.length === 1 ? "it" : "them"} lets every
+              eligible doctor on this roster see and claim them. Doctors who
+              could not see them before will be notified.
+            </p>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3 text-sm" style={{ color: tokens.muted }}>
+            <p>
+              Publish these drafts to everyone on the roster, or give selected
+              doctors early access first and open them to everyone later.
+            </p>
+            <div className="flex flex-col gap-2">
+              <label
+                className="flex cursor-pointer items-start gap-2 rounded-xl p-3"
+                style={{
+                  background:
+                    publishAudience === "all" ? tokens.primaryTint : tokens.surface,
+                  border: `1px solid ${
+                    publishAudience === "all" ? tokens.primary : tokens.border
+                  }`,
+                }}
+              >
+                <input
+                  type="radio"
+                  name="publish-audience"
+                  checked={publishAudience === "all"}
+                  onChange={() => setPublishAudience("all")}
+                  style={{ marginTop: 2, accentColor: tokens.primary }}
+                />
+                <span className="min-w-0">
+                  <span
+                    className="block text-xs font-extrabold"
+                    style={{ color: tokens.ink }}
+                  >
+                    All eligible doctors
+                  </span>
+                  <span className="block text-[11px]" style={{ color: tokens.muted }}>
+                    Every active doctor on this roster can see and claim{" "}
+                    {publishPrompt?.slotIds.length === 1 ? "it" : "them"} straight
+                    away. They will be notified.
+                  </span>
+                </span>
+              </label>
+              <label
+                className="flex cursor-pointer items-start gap-2 rounded-xl p-3"
+                style={{
+                  background:
+                    publishAudience === "selected"
+                      ? tokens.primaryTint
+                      : tokens.surface,
+                  border: `1px solid ${
+                    publishAudience === "selected" ? tokens.primary : tokens.border
+                  }`,
+                }}
+              >
+                <input
+                  type="radio"
+                  name="publish-audience"
+                  checked={publishAudience === "selected"}
+                  onChange={() => setPublishAudience("selected")}
+                  style={{ marginTop: 2, accentColor: tokens.primary }}
+                />
+                <span className="min-w-0">
+                  <span
+                    className="block text-xs font-extrabold"
+                    style={{ color: tokens.ink }}
+                  >
+                    Selected doctors first (early access)
+                  </span>
+                  <span className="block text-[11px]" style={{ color: tokens.muted }}>
+                    Only the doctors you choose can see and claim{" "}
+                    {publishPrompt?.slotIds.length === 1 ? "it" : "them"}. You can
+                    open {publishPrompt?.slotIds.length === 1 ? "it" : "them"} to
+                    everyone later.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            {publishAudience === "selected" ? (
+              <>
+                <div
+                  className="text-[11px] font-bold uppercase tracking-wide"
+                  style={{ color: tokens.muted }}
+                >
+                  Who gets early access?
+                </div>
+                {members.length === 0 ? (
+                  <div
+                    className="rounded-xl p-3 text-xs font-medium"
+                    style={{
+                      background: tokens.bg,
+                      border: `1px solid ${tokens.border}`,
+                      color: tokens.muted,
+                    }}
+                  >
+                    No active doctors on this roster yet.
+                  </div>
+                ) : (
+                  <div
+                    className="flex max-h-56 flex-col gap-1 overflow-y-auto rounded-xl p-2"
+                    style={{
+                      background: tokens.surface,
+                      border: `1px solid ${tokens.border}`,
+                    }}
+                  >
+                    {members.map((member) => {
+                      const checked = publishTargetIds.includes(member.staffId);
+                      return (
+                        <label
+                          key={member.staffId}
+                          className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-semibold"
+                          style={{
+                            color: tokens.ink,
+                            background: checked
+                              ? tokens.primaryTint
+                              : "transparent",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => togglePublishTarget(member.staffId)}
+                            style={{ accentColor: tokens.primary }}
+                          />
+                          <span className="min-w-0 flex-1 truncate">
+                            {member.fullName}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+                {publishTargetIds.length > 0 ? (
+                  <div
+                    className="flex items-start gap-1.5 text-xs font-semibold"
+                    style={{ color: tokens.amberInk }}
+                  >
+                    <Zap
+                      size={13}
+                      className="mt-0.5 shrink-0"
+                      color={tokens.amberInk}
+                      fill={tokens.amber}
+                    />
+                    <span>
+                      {publishTargetIds.length}{" "}
+                      {publishTargetIds.length === 1 ? "doctor" : "doctors"} will
+                      get early access and be notified in the app.
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className="text-[11px] font-medium"
+                    style={{ color: tokens.muted }}
+                  >
+                    Choose at least one doctor to publish.
+                  </div>
+                )}
+              </>
+            ) : null}
           </div>
         )}
       </Modal>

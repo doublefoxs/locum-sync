@@ -367,7 +367,7 @@ export function Modal({
         <div className="flex-1 overflow-y-auto p-5">{children}</div>
         {footer ? (
           <div
-            className="flex items-center justify-end gap-2 px-5 py-4"
+            className="flex flex-wrap items-center justify-end gap-2 px-5 py-4"
             style={{ borderTop: `1px solid ${tokens.border}` }}
           >
             {footer}

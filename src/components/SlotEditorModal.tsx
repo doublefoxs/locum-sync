@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Copy, Mail, Pencil, UserPlus, Zap } from "lucide-react";
+import { AlertTriangle, Copy, Mail, Pencil, Trash2, UserPlus, Zap } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { PROFESSIONS } from "../lib/constants";
 import {
@@ -30,6 +30,7 @@ export function SlotEditorModal({
   members,
   onClose,
   onSaved,
+  onRemove,
 }: {
   open: boolean;
   mode: "create" | "edit";
@@ -40,15 +41,17 @@ export function SlotEditorModal({
   members: Member[];
   onClose: () => void;
   onSaved: () => void | Promise<void>;
+  onRemove?: () => void;
 }) {
   const [startTime, setStartTime] = useState(unit.defaultStart);
   const [duration, setDuration] = useState(unit.defaultDurationMinutes);
   const [pay, setPay] = useState(unit.defaultPayNgn);
   const [capacity, setCapacity] = useState(1);
   const [visibility, setVisibility] = useState<"broadcast" | "targeted">("broadcast");
-  const [targetStaffId, setTargetStaffId] = useState("");
+  const [targetStaffIds, setTargetStaffIds] = useState<string[]>([]);
   const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState<"draft" | "publish" | "save" | null>(null);
+  const busy = saving !== null;
   const [releasingId, setReleasingId] = useState<string | null>(null);
   const [doctorForm, setDoctorForm] = useState<{
     assignmentId: string | null;
@@ -82,7 +85,7 @@ export function SlotEditorModal({
     setPay(slot ? slot.payNgn : unit.defaultPayNgn);
     setCapacity(slot ? slot.capacity : 1);
     setVisibility(slot?.visibility ?? "broadcast");
-    setTargetStaffId(slot?.targetStaffIds?.[0] ?? "");
+    setTargetStaffIds(slot?.targetStaffIds ?? []);
     setError("");
   }, [open, slot, unit, timezone]);
 
@@ -92,6 +95,11 @@ export function SlotEditorModal({
     setInviteLink("");
     setInviteNotice("");
   }, [open, slot?.id]);
+
+  const removeShift = () => {
+    if (!onRemove) return;
+    onRemove();
+  };
 
   const timeChanged =
     slot !== null && timeInput(slot.startAt, timezone) !== startTime;
@@ -107,37 +115,95 @@ export function SlotEditorModal({
     Boolean(slot && slot.taken > 0) &&
     (timeChanged || durationChanged || payChanged);
 
-  const save = async () => {
+  const isCreate = mode === "create";
+  const isEditDraft = mode === "edit" && Boolean(slot?.isDraft);
+  const isLiveEdit = mode === "edit" && Boolean(slot) && !slot?.isDraft;
+  // For create and draft-edit the audience applies only when the admin
+  // publishes now; "Save draft" / "Add as draft" ignores it.
+  const needsTargets = visibility === "targeted" && targetStaffIds.length === 0;
+  const publishLabel =
+    visibility === "targeted" && targetStaffIds.length > 0
+      ? `Publish to ${targetStaffIds.length} ${
+          targetStaffIds.length === 1 ? "doctor" : "doctors"
+        }`
+      : "Publish now";
+
+  const toggleTarget = (staffId: string) => {
+    setTargetStaffIds((current) =>
+      current.includes(staffId)
+        ? current.filter((id) => id !== staffId)
+        : [...current, staffId],
+    );
+  };
+
+  const save = async (action: "draft" | "publish" | "save") => {
+    if (saving) return;
     setError("");
-    setSaving(true);
+    setSaving(action);
     try {
-      const body = {
+      const base = {
         startTime,
         durationMinutes: duration,
         payNgn: pay,
         capacity,
-        visibility,
-        targetStaffId: visibility === "targeted" ? targetStaffId || null : null,
       };
+      const publishAudience = visibility === "targeted" ? "selected" : "all";
+      const publishTargets =
+        visibility === "targeted" ? targetStaffIds : undefined;
 
       if (mode === "create") {
         await api("/slots", {
           method: "POST",
-          body: {
-            unitId: unit.id,
-            slotDate: date,
-            ...body,
-          },
+          body:
+            action === "publish"
+              ? {
+                  unitId: unit.id,
+                  slotDate: date,
+                  ...base,
+                  audience: publishAudience,
+                  targetStaffIds: publishTargets,
+                }
+              : {
+                  unitId: unit.id,
+                  slotDate: date,
+                  ...base,
+                },
         });
       } else if (slot) {
-        await api(`/slots/${slot.id}`, { method: "PATCH", body });
+        if (slot.isDraft) {
+          // Saving a draft only updates the shift. Publishing first saves the
+          // edits, then makes the draft live for the chosen audience.
+          await api(`/slots/${slot.id}`, {
+            method: "PATCH",
+            body: base,
+          });
+          if (action === "publish") {
+            await api("/slots/publish", {
+              method: "POST",
+              body: {
+                slotIds: [slot.id],
+                audience: publishAudience,
+                targetStaffIds: publishTargets,
+              },
+            });
+          }
+        } else {
+          await api(`/slots/${slot.id}`, {
+            method: "PATCH",
+            body: {
+              ...base,
+              visibility,
+              targetStaffIds: visibility === "targeted" ? targetStaffIds : [],
+            },
+          });
+        }
       }
       await onSaved();
       onClose();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not save the shift.");
     } finally {
-      setSaving(false);
+      setSaving(null);
     }
   };
 
@@ -250,26 +316,92 @@ export function SlotEditorModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={mode === "create" ? `Add shift \u00B7 ${unit.name}` : `Edit shift \u00B7 ${unit.name}`}
+      title={
+        isCreate
+          ? `Add shift \u00B7 ${unit.name}`
+          : isEditDraft
+            ? `Edit draft shift \u00B7 ${unit.name}`
+            : `Edit shift \u00B7 ${unit.name}`
+      }
       subtitle={longDateLabel(date)}
       footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            loading={saving}
-            onClick={save}
-            disabled={visibility === "targeted" && !targetStaffId}
-          >
-            {mode === "create" ? "Create shift" : "Save shift"}
-          </Button>
-        </>
+        isCreate ? (
+          <>
+            <Button variant="ghost" disabled={busy} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              variant="secondary"
+              loading={saving === "draft"}
+              disabled={busy}
+              onClick={() => void save("draft")}
+            >
+              Add as draft
+            </Button>
+            <Button
+              variant="primary"
+              icon={<Zap size={14} />}
+              loading={saving === "publish"}
+              disabled={busy || needsTargets}
+              onClick={() => void save("publish")}
+            >
+              {publishLabel}
+            </Button>
+          </>
+        ) : isEditDraft ? (
+          <>
+            <Button variant="ghost" disabled={busy} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              variant="secondary"
+              loading={saving === "draft"}
+              disabled={busy}
+              onClick={() => void save("draft")}
+            >
+              Save draft
+            </Button>
+            <Button
+              variant="primary"
+              icon={<Zap size={14} />}
+              loading={saving === "publish"}
+              disabled={busy || needsTargets}
+              onClick={() => void save("publish")}
+            >
+              {publishLabel}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="ghost" disabled={busy} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={saving === "save"}
+              disabled={busy || needsTargets}
+              onClick={() => void save("save")}
+            >
+              Save shift
+            </Button>
+          </>
+        )
       }
     >
       <div className="flex flex-col gap-4">
         {error ? <Banner tone="error">{error}</Banner> : null}
+        {isCreate || isEditDraft ? (
+          <Banner tone="info">
+            <span className="flex items-start gap-1.5">
+              <Zap size={15} className="mt-0.5 shrink-0" />
+              <span>
+                {isCreate
+                  ? "Add this shift as a draft (only admins can see it), or publish it right away to everyone — or to selected doctors first for early access."
+                  : "This is a draft. Only admins can see it. Publish it now using the options below, or save it as a draft to publish later. You can also remove it below."}
+              </span>
+            </span>
+          </Banner>
+        ) : null}
         {willReconfirm ? (
           <Banner tone="warning">
             <span className="flex items-start gap-1.5">
@@ -361,7 +493,7 @@ export function SlotEditorModal({
                         size="sm"
                         variant="ghost"
                         icon={<Pencil size={12} />}
-                        disabled={saving || doctorBusy || invitingId !== null}
+                        disabled={busy || doctorBusy || invitingId !== null}
                         onClick={() => openDoctorForm(claimant)}
                       >
                         Edit
@@ -371,7 +503,7 @@ export function SlotEditorModal({
                         variant="ghost"
                         icon={<Mail size={12} />}
                         loading={invitingId === claimant.id}
-                        disabled={saving || doctorBusy || releasingId !== null}
+                        disabled={busy || doctorBusy || releasingId !== null}
                         onClick={() => void sendInvite(claimant)}
                       >
                         {claimant.invitePending ? "Resend invite" : "Send invite"}
@@ -383,7 +515,7 @@ export function SlotEditorModal({
                       size="sm"
                       variant="ghost"
                       loading={releasingId === claimant.id}
-                      disabled={saving || releasingId !== null || doctorBusy}
+                      disabled={busy || releasingId !== null || doctorBusy}
                       style={{ color: tokens.danger }}
                       onClick={() => void release(claimant)}
                     >
@@ -400,7 +532,7 @@ export function SlotEditorModal({
           </section>
         ) : null}
 
-        {mode === "edit" && slot ? (
+        {mode === "edit" && slot && !slot.isDraft ? (
           <section
             className="flex flex-col gap-2 rounded-xl p-3"
             style={{ background: tokens.bg, border: `1px solid ${tokens.border}` }}
@@ -569,43 +701,105 @@ export function SlotEditorModal({
           </section>
         ) : null}
 
+        {mode === "edit" && slot && slot.taken === 0 && onRemove ? (
+          <section
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl p-3"
+            style={{ background: tokens.dangerTint, border: `1px solid ${tokens.dangerBorder}` }}
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-extrabold" style={{ color: tokens.danger }}>
+                {slot.isDraft ? "Remove this draft" : "Remove this shift"}
+              </div>
+              <div className="text-[11px] font-medium" style={{ color: tokens.muted }}>
+                {slot.isDraft
+                  ? "No one has claimed it yet. Removing it deletes the draft from the board."
+                  : "No one has claimed it yet."}
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<Trash2 size={13} />}
+              onClick={removeShift}
+            >
+              Remove shift
+            </Button>
+          </section>
+        ) : null}
+
         <Field
-          label="Who can see it"
-          hint="Targeted shifts are invisible to everyone else."
+          label={isLiveEdit ? "Who can see it" : "Who can see it when published"}
+          hint={
+            isLiveEdit
+              ? "Open to every eligible doctor, or give selected doctors early access first."
+              : "Used when you publish now. Leave it on All eligible doctors to open the shift to everyone, or give selected doctors early access first."
+          }
         >
           <Select
             value={visibility}
             onChange={(event) => {
               const next = event.target.value as "broadcast" | "targeted";
               setVisibility(next);
-              if (next === "broadcast") setTargetStaffId("");
+              if (next === "broadcast") setTargetStaffIds([]);
             }}
           >
-            <option value="broadcast">Whole eligible roster</option>
-            <option value="targeted">One person only</option>
+            <option value="broadcast">All eligible doctors</option>
+            <option value="targeted">Selected doctors first (early access)</option>
           </Select>
         </Field>
 
         {visibility === "targeted" ? (
-          <Field label="Share only with" required>
-            <Select
-              value={targetStaffId}
-              onChange={(event) => setTargetStaffId(event.target.value)}
-            >
-              <option value="">Choose a person</option>
-              {members.map((member) => (
-                <option key={member.staffId} value={member.staffId}>
-                  {member.fullName}
-                </option>
-              ))}
-            </Select>
+          <Field label="Early access for" hint="Only these doctors can see and claim it for now." required>
+            {members.length === 0 ? (
+              <div className="text-[11px] font-medium" style={{ color: tokens.muted }}>
+                No active doctors on this roster yet.
+              </div>
+            ) : (
+              <div
+                className="flex max-h-52 flex-col gap-1 overflow-y-auto rounded-xl p-2"
+                style={{
+                  background: tokens.surface,
+                  border: `1px solid ${tokens.border}`,
+                }}
+              >
+                {members.map((member) => {
+                  const checked = targetStaffIds.includes(member.staffId);
+                  return (
+                    <label
+                      key={member.staffId}
+                      className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-semibold"
+                      style={{
+                        color: tokens.ink,
+                        background: checked ? tokens.primaryTint : "transparent",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleTarget(member.staffId)}
+                        style={{ accentColor: tokens.primary }}
+                      />
+                      <span className="min-w-0 flex-1 truncate">{member.fullName}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </Field>
         ) : null}
 
         {visibility === "targeted" ? (
-          <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: tokens.amberInk }}>
-            <Zap size={13} color={tokens.amberInk} fill={tokens.amber} />
-            This shift will show as an urgent share for that person.
+          <div className="flex items-start gap-1.5 text-xs font-semibold" style={{ color: tokens.amberInk }}>
+            <Zap size={13} className="mt-0.5 shrink-0" color={tokens.amberInk} fill={tokens.amber} />
+            <span>
+              {isLiveEdit
+                ? targetStaffIds.length > 0
+                  ? `Early access: ${targetStaffIds.length} ${targetStaffIds.length === 1 ? "doctor" : "doctors"} can see and claim this shift until you open it to everyone.`
+                  : "Choose at least one doctor to give early access."
+                : targetStaffIds.length > 0
+                  ? `Publishing now: ${targetStaffIds.length} ${targetStaffIds.length === 1 ? "doctor" : "doctors"} will get early access and be notified in the app.`
+                  : "Choose at least one doctor to publish to."}
+            </span>
           </div>
         ) : null}
       </div>

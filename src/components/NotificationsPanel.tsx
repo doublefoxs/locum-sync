@@ -32,6 +32,10 @@ function notificationTitle(notification: AppNotification): string {
       return `Roster admin access removed for ${text(payload, "rosterName")}`;
     case "urgent_share":
       return `${text(payload, "unitName")} was shared with you`;
+    case "early_access":
+      return `Early access: ${text(payload, "unitName")} is open for you first`;
+    case "new_shifts":
+      return `New shifts are open in ${text(payload, "rosterName") || "your roster"}`;
     case "reconfirm_needed":
       return "A shift you claimed has changed";
     case "slot_released":
@@ -47,6 +51,10 @@ function notificationTitle(notification: AppNotification): string {
       return text(payload, "releasedByName")
         ? "You were removed from a shift"
         : `${text(payload, "unitName")} was released`;
+    case "slot_restored":
+      return text(payload, "restoredByName")
+        ? `${text(payload, "restoredByName")} put you back on a shift`
+        : "You were put back on a shift";
     case "payment_queried":
       return `${text(payload, "staffName") || "A payment"} was queried`;
     default:
@@ -60,8 +68,14 @@ function notificationBody(notification: AppNotification): string {
     case "urgent_share":
     case "reconfirm_needed":
       return "Open the roster to review the latest details.";
+    case "early_access":
+      return `${text(payload, "unitName")}${text(payload, "rosterName") ? ` · ${text(payload, "rosterName")}` : ""} — you can see and claim it before other doctors.`;
+    case "new_shifts":
+      return `${text(payload, "unitName")}${text(payload, "rosterName") ? ` · ${text(payload, "rosterName")}` : ""} is now open to everyone.`;
     case "join_request":
       return "Review their profile in the staff pool.";
+    case "slot_restored":
+      return `${text(payload, "unitName")}${text(payload, "rosterName") ? ` · ${text(payload, "rosterName")}` : ""}`;
     case "payment_queried":
       return `${text(payload, "unitName")} · ${text(payload, "rosterName")}: ${text(payload, "note")}`;
     case "slot_released":
