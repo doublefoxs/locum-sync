@@ -279,6 +279,238 @@ export async function getFinanceShifts(
   });
 }
 
+const accountabilityScopeSchema = z.enum(["checked_in", "booked"]);
+
+type AccountabilityRow = {
+  slot_id: string;
+  roster_name: string;
+  unit_name: string;
+  slot_date: string;
+  start_at: string;
+  end_at: string;
+  slot_pay_ngn: number;
+  capacity: number;
+  is_draft: boolean;
+  visibility: string;
+  taken: number | string;
+  assignment_id: string | null;
+  assignment_status: string | null;
+  staff_name: string | null;
+  profession_code: string | null;
+  phone: string | null;
+  is_placeholder: boolean | null;
+  sign_in_at: string | null;
+  sign_out_at: string | null;
+  sign_in_method: string | null;
+  sign_out_method: string | null;
+};
+
+function shiftStatusLabel(row: { is_draft: boolean; taken: number | string; capacity: number }): string {
+  if (row.is_draft) return "Draft";
+  const taken = Number(row.taken ?? 0);
+  if (taken >= row.capacity) return "Filled";
+  if (taken > 0) return "Partially filled";
+  return "Needs cover";
+}
+
+function cameLabel(row: { sign_in_at: string | null; assignment_status: string | null }): string {
+  if (!row.assignment_status) return "No booking";
+  if (row.sign_in_at) return "Checked in";
+  if (row.assignment_status === "no_show") return "No show";
+  if (row.assignment_status === "completed") return "Completed";
+  if (row.assignment_status === "pending_reconfirmation") return "Awaiting confirmation";
+  return "Not checked in";
+}
+
+function csvLine(values: Array<unknown>): string {
+  return values
+    .map((value) => {
+      const text = value === null || value === undefined ? "" : String(value);
+      return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    })
+    .join(",");
+}
+
+export async function exportAccountabilityShifts(
+  req: Request,
+  url: URL,
+): Promise<Response> {
+  const user = await requireAuth(req);
+  const staff = await resolveStaff(user);
+  const range = parseDateRange(url);
+  const access = await requirePaymentAccess(staff.id);
+  const scope = parseBody(
+    accountabilityScopeSchema,
+    url.searchParams.get("scope") ?? "booked",
+  );
+  const rosterIdParam = url.searchParams.get("rosterId");
+  const rosterId =
+    rosterIdParam && uuid.safeParse(rosterIdParam).success ? rosterIdParam : null;
+
+  const rows = await many<AccountabilityRow>(
+    `select s.id as slot_id, r.name as roster_name, u.name as unit_name,
+            s.slot_date::text as slot_date, s.start_at, s.end_at,
+            s.pay_ngn as slot_pay_ngn, s.capacity, s.is_draft, s.visibility,
+            coalesce(sf.taken, 0)::int as taken,
+            a.id as assignment_id, a.status as assignment_status,
+            st.full_name as staff_name, st.profession_code, st.phone,
+            st.is_placeholder,
+            at.sign_in_at, at.sign_out_at, at.sign_in_method, at.sign_out_method
+     from slots s
+     join rosters r on r.id = s.roster_id
+     join units u on u.id = s.unit_id
+     left join slot_fill sf on sf.slot_id = s.id
+     left join assignments a
+       on a.slot_id = s.id
+      and a.status in ('booked','pending_reconfirmation','checked_in','completed','no_show')
+     left join staff st on st.id = a.staff_id
+     left join attendance at on at.assignment_id = a.id
+     where (r.hospital_id = any($1::uuid[]) or s.roster_id = any($4::uuid[]))
+       and s.slot_date >= $2::date
+       and s.slot_date <= $3::date
+       and s.cancelled_at is null
+       and ($5::uuid is null or s.roster_id = $5::uuid)
+     order by s.slot_date asc, r.name asc, u.name asc, st.full_name asc nulls last, s.start_at asc`,
+    [access.hospitalIds, range.from, range.to, access.rosterIds, rosterId],
+  );
+
+  const out: string[] = [
+    csvLine([
+      "Date",
+      "Roster",
+      "Unit",
+      "Shift status",
+      "Visibility",
+      "Draft",
+      "Capacity",
+      "Seats taken",
+      "Start",
+      "End",
+      "Doctor",
+      "Doctor type",
+      "Profession",
+      "Phone",
+      "Assignment status",
+      "Came?",
+      "Sign in",
+      "Sign out",
+      "Sign-in method",
+      "Sign-out method",
+      "Expected pay (NGN)",
+    ]),
+  ];
+
+  const emittedSlot = new Set<string>();
+  for (const row of rows) {
+    const hasAssignment = Boolean(row.assignment_id);
+    const checkedIn = Boolean(row.sign_in_at);
+    if (scope === "checked_in" && hasAssignment && !checkedIn) continue;
+
+    if (hasAssignment) {
+      emittedSlot.add(row.slot_id);
+      out.push(
+        csvLine([
+          row.slot_date,
+          row.roster_name,
+          row.unit_name,
+          shiftStatusLabel(row),
+          row.visibility === "targeted" ? "Targeted (early access)" : "All doctors",
+          row.is_draft ? "Yes" : "No",
+          row.capacity,
+          Number(row.taken ?? 0),
+          toIso(row.start_at) ?? "",
+          toIso(row.end_at) ?? "",
+          row.staff_name ?? "",
+          row.is_placeholder ? "Added manually" : "Account",
+          row.profession_code ?? "",
+          row.phone ?? "",
+          row.assignment_status ?? "",
+          cameLabel(row),
+          toIso(row.sign_in_at) ?? "",
+          toIso(row.sign_out_at) ?? "",
+          row.sign_in_method ?? "",
+          row.sign_out_method ?? "",
+          row.slot_pay_ngn,
+        ]),
+      );
+      continue;
+    }
+
+    if (emittedSlot.has(row.slot_id)) continue;
+    emittedSlot.add(row.slot_id);
+    out.push(
+      csvLine([
+        row.slot_date,
+        row.roster_name,
+        row.unit_name,
+        shiftStatusLabel(row),
+        row.visibility === "targeted" ? "Targeted (early access)" : "All doctors",
+        row.is_draft ? "Yes" : "No",
+        row.capacity,
+        Number(row.taken ?? 0),
+        toIso(row.start_at) ?? "",
+        toIso(row.end_at) ?? "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "No booking",
+        "",
+        "",
+        "",
+        "",
+        row.slot_pay_ngn,
+      ]),
+    );
+  }
+
+  // Also emit slot-only rows for slots that had assignments but none matched scope (e.g. checked_in scope).
+  // The query returns one row per assignment; slots with no assignments were emitted above.
+  // Slots with assignments but filtered out by scope need a slot-only row if not emitted.
+  // We can do a second pass: collect all slot keys seen in raw rows and add missing.
+  const allSlots = new Map<string, AccountabilityRow>();
+  for (const row of rows) if (!allSlots.has(row.slot_id)) allSlots.set(row.slot_id, row);
+  for (const [slotId, row] of allSlots) {
+    if (emittedSlot.has(slotId)) continue;
+    emittedSlot.add(slotId);
+    out.push(
+      csvLine([
+        row.slot_date,
+        row.roster_name,
+        row.unit_name,
+        shiftStatusLabel(row),
+        row.visibility === "targeted" ? "Targeted (early access)" : "All doctors",
+        row.is_draft ? "Yes" : "No",
+        row.capacity,
+        Number(row.taken ?? 0),
+        toIso(row.start_at) ?? "",
+        toIso(row.end_at) ?? "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "No matching booking",
+        "",
+        "",
+        "",
+        "",
+        row.slot_pay_ngn,
+      ]),
+    );
+  }
+
+  return new Response(out.join("\r\n"), {
+    status: 200,
+    headers: {
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="locum-sync-accountability-${scope}-${range.from}-to-${range.to}.csv"`,
+      "cache-control": "no-store",
+    },
+  });
+}
+
 export async function exportFinanceShifts(
   req: Request,
   url: URL,
