@@ -66,22 +66,112 @@ export function cellDate(key: string): string | null {
   return separator < 0 ? null : key.slice(separator + 1);
 }
 
+export type BoardStatusFilter =
+  | "all"
+  | "draft"
+  | "need_cover"
+  | "taken"
+  | "targeted"
+  | "needs_reconfirm"
+  | "manual";
+
+export type BoardStatusSlot = {
+  isDraft: boolean;
+  taken: number;
+  capacity: number;
+  visibility?: "broadcast" | "targeted";
+  claimants?: Array<{
+    status?: string;
+    isPlaceholder?: boolean;
+  }>;
+};
+
+/** Which board filter bucket a slot belongs to. Drafts never count as taken. */
+export function slotBoardStatus(
+  slot: BoardStatusSlot,
+): "draft" | "need_cover" | "taken" {
+  if (slot.isDraft) return "draft";
+  return slot.taken >= slot.capacity ? "taken" : "need_cover";
+}
+
+function hasPendingReconfirmation(slot: BoardStatusSlot): boolean {
+  return (slot.claimants ?? []).some(
+    (claimant) => claimant.status === "pending_reconfirmation",
+  );
+}
+
+function hasManualClaimant(slot: BoardStatusSlot): boolean {
+  return (slot.claimants ?? []).some((claimant) => claimant.isPlaceholder);
+}
+
+/**
+ * Whether a board cell should stay visible under the status filter.
+ * "all" shows every cell including empty ones. The state buckets
+ * (draft/need cover/taken) are mutually exclusive; the attribute filters
+ * (targeted/needs reconfirm/manual) match slots with that property.
+ */
+export function matchesBoardFilter(
+  slot: BoardStatusSlot | null | undefined,
+  filter: BoardStatusFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (!slot) return false;
+  switch (filter) {
+    case "draft":
+    case "need_cover":
+    case "taken":
+      return slotBoardStatus(slot) === filter;
+    case "targeted":
+      return !slot.isDraft && slot.visibility === "targeted";
+    case "needs_reconfirm":
+      return hasPendingReconfirmation(slot);
+    case "manual":
+      return hasManualClaimant(slot);
+  }
+}
+
+/** Counts for each filter chip. "all" counts every slot on the board. */
+export function boardFilterCounts(
+  slots: readonly BoardStatusSlot[],
+): Record<BoardStatusFilter, number> {
+  const counts: Record<BoardStatusFilter, number> = {
+    all: slots.length,
+    draft: 0,
+    need_cover: 0,
+    taken: 0,
+    targeted: 0,
+    needs_reconfirm: 0,
+    manual: 0,
+  };
+  for (const slot of slots) {
+    counts[slotBoardStatus(slot)] += 1;
+    if (!slot.isDraft && slot.visibility === "targeted") counts.targeted += 1;
+    if (hasPendingReconfirmation(slot)) counts.needs_reconfirm += 1;
+    if (hasManualClaimant(slot)) counts.manual += 1;
+  }
+  return counts;
+}
+
 /**
  * Whether a cell may join the current multi-select.
  *
- * Rows are days, and two units on the same day usually overlap in time, so only
- * one cell per row can ever be part of a selection. A cell that is already
- * selected always stays selectable so it can be unticked again.
+ * Doctors may only pick one cell per row because two units on the same day
+ * usually overlap in time. Admins can pick any combination across rows and
+ * columns (`allowSameDay`). A cell that is already selected always stays
+ * selectable so it can be unticked again.
  */
 export function canSelectCell(
   cell: { unitId: string; date: string },
   selected: ReadonlySet<string>,
   otherwiseEligible: boolean,
+  allowSameDay = false,
 ): boolean {
   const key = cellKey(cell.unitId, cell.date);
   if (selected.has(key)) return true;
-  for (const selectedKey of selected) {
-    if (cellDate(selectedKey) === cell.date) return false;
+  if (!allowSameDay) {
+    for (const selectedKey of selected) {
+      if (cellDate(selectedKey) === cell.date) return false;
+    }
   }
   return otherwiseEligible;
 }
