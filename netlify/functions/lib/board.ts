@@ -10,6 +10,7 @@ type SlotRow = {
   pay_ngn: number;
   capacity: number;
   visibility: "broadcast" | "targeted";
+  is_draft: boolean;
   version: number;
   cancelled_at: string | null;
   taken: number | string;
@@ -63,6 +64,7 @@ export type BoardSlot = {
   payNgn: number;
   capacity: number;
   visibility: "broadcast" | "targeted";
+  isDraft: boolean;
   version: number;
   taken: number;
   targetedToMe: boolean;
@@ -140,7 +142,8 @@ export async function loadBoard(input: {
 
   const visibilityFilter = admin
     ? ""
-    : `and (
+    : `and s.is_draft = false
+       and (
          s.visibility = 'broadcast'
          or exists (
            select 1 from slot_targets t
@@ -155,7 +158,7 @@ export async function loadBoard(input: {
   const slots = await many<SlotRow>(
     `select s.id, s.unit_id, s.slot_date::text as slot_date,
             s.start_at, s.end_at, s.pay_ngn,
-            s.capacity, s.visibility, s.version, s.cancelled_at,
+            s.capacity, s.visibility, s.is_draft, s.version, s.cancelled_at,
             coalesce(sf.taken, 0)::int as taken,
             ${
               admin
@@ -253,6 +256,7 @@ export async function loadBoard(input: {
       payNgn: slot.pay_ngn,
       capacity: slot.capacity,
       visibility: slot.visibility,
+      isDraft: Boolean(slot.is_draft),
       version: slot.version,
       taken: Number(slot.taken ?? 0),
       targetedToMe: Boolean(slot.targeted_to_me),
