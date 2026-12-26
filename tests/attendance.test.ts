@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { attendanceState } from "../netlify/functions/lib/attendance.js";
+import {
+  assertManualAttendanceTimes,
+  attendanceState,
+} from "../netlify/functions/lib/attendance.js";
+import { extractQrToken, isShiftDayReached } from "../src/lib/attendance";
 import {
   hashDeviceSecret,
   issueDeskQrToken,
@@ -44,6 +48,86 @@ describe("attendance state", () => {
         new Date("2026-01-01T17:00:00.000Z"),
       ),
     ).toBe("Shift complete");
+  });
+});
+
+describe("manual attendance times", () => {
+  const now = new Date("2026-01-01T10:00:00.000Z");
+
+  it("allows past and current sign-out times", () => {
+    expect(() =>
+      assertManualAttendanceTimes({
+        signInAt: null,
+        signOutAt: "2026-01-01T09:59:00.000Z",
+        now,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertManualAttendanceTimes({
+        signInAt: null,
+        signOutAt: "2026-01-01T10:00:00.000Z",
+        now,
+      }),
+    ).not.toThrow();
+  });
+
+  it("rejects a future sign-out time", () => {
+    expect(() =>
+      assertManualAttendanceTimes({
+        signInAt: "2026-01-01T08:00:00.000Z",
+        signOutAt: "2026-01-01T10:00:01.000Z",
+        now,
+      }),
+    ).toThrow(/future/i);
+    try {
+      assertManualAttendanceTimes({
+        signInAt: null,
+        signOutAt: "2026-01-02T10:00:00.000Z",
+        now,
+      });
+      throw new Error("expected validation to fail");
+    } catch (err) {
+      expect((err as { code?: string }).code).toBe("FUTURE_SIGN_OUT");
+    }
+  });
+
+  it("keeps the empty and before-sign-in checks", () => {
+    expect(() =>
+      assertManualAttendanceTimes({ signInAt: null, signOutAt: null, now }),
+    ).toThrow(/sign-in or sign-out/i);
+    expect(() =>
+      assertManualAttendanceTimes({
+        signInAt: "2026-01-01T09:00:00.000Z",
+        signOutAt: "2026-01-01T08:00:00.000Z",
+        now,
+      }),
+    ).toThrow(/before sign-in/i);
+  });
+});
+
+describe("QR content helpers", () => {
+  it("extracts the token from a deep link or a bare token", () => {
+    expect(
+      extractQrToken("https://locum-booking.netlify.app/app/attendance?qr=abc.def.ghi"),
+    ).toBe("abc.def.ghi");
+    expect(extractQrToken("abc.def.ghi")).toBe("abc.def.ghi");
+    expect(extractQrToken("  https://example.test/app/attendance?qr=xyz  ")).toBe("xyz");
+  });
+
+  it("only allows syncing once the shift day has arrived in the hospital timezone", () => {
+    const timezone = "Africa/Lagos"; // UTC+1
+    // 23:30 UTC on 1 Jan is already 00:30 on 2 Jan in Lagos.
+    const now = new Date("2026-01-01T23:30:00.000Z");
+    expect(isShiftDayReached({ slotDate: "2026-01-01", timezone }, now)).toBe(true);
+    expect(isShiftDayReached({ slotDate: "2026-01-02", timezone }, now)).toBe(true);
+    expect(isShiftDayReached({ slotDate: "2026-01-03", timezone }, now)).toBe(false);
+    // Earlier the same UTC evening, 2 Jan is still in the future in Lagos.
+    expect(
+      isShiftDayReached(
+        { slotDate: "2026-01-02", timezone },
+        new Date("2026-01-01T22:30:00.000Z"),
+      ),
+    ).toBe(false);
   });
 });
 
