@@ -3,6 +3,7 @@ import { useSession } from "../context/SessionContext";
 import {
   AlertTriangle,
   Copy,
+  Download,
   Search,
   Wallet,
 } from "lucide-react";
@@ -162,6 +163,7 @@ export function FinancePage() {
   const [review, setReview] = useState<ReviewState | null>(null);
   const [reviewNote, setReviewNote] = useState("");
   const [exportPrompt, setExportPrompt] = useState<ExportPrompt | null>(null);
+  const [accountabilityOpen, setAccountabilityOpen] = useState(false);
 
   const range = useMemo(
     () => presetRange(datePreset, customFrom, customTo),
@@ -413,6 +415,40 @@ export function FinancePage() {
     }
   }
 
+  async function exportAccountability(scope: "checked_in" | "booked") {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const query = new URLSearchParams({
+        from: range.from,
+        to: range.to,
+        scope,
+      });
+      const csv = await apiText(`/finance/accountability-export?${query.toString()}`);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `locum-sync-accountability-${scope}-${range.from}-to-${range.to}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setBanner({
+        tone: "success",
+        text:
+          scope === "checked_in"
+            ? "Accountability CSV downloaded (checked-in staff only)."
+            : "Accountability CSV downloaded (all booked staff).",
+      });
+      setAccountabilityOpen(false);
+    } catch (error) {
+      setBanner({ tone: "error", text: (error as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function copyAccountNumber(payment: FinancePayment) {
     if (!canPay || !payment.accountNumber) return;
     try {
@@ -655,6 +691,15 @@ export function FinancePage() {
         <div className="flex items-center gap-2">
           <Button variant="secondary" size="sm" onClick={() => void reload()} disabled={loading || busy}>
             Refresh
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Download size={14} />}
+            onClick={() => setAccountabilityOpen(true)}
+            disabled={busy}
+          >
+            Accountability CSV
           </Button>
           {withTooltip(
             <Button
@@ -1098,6 +1143,29 @@ export function FinancePage() {
             </Button>
             <Button disabled={busy} onClick={() => void finishExport(true)}>
               Download & mark paid
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={accountabilityOpen}
+        title="Finance accountability export"
+        subtitle={`All shifts in range ${range.from} to ${range.to} (drafts, needs cover, filled, awaiting confirmation).`}
+        onClose={() => setAccountabilityOpen(false)}
+      >
+        <div className="space-y-4">
+          <div className="rounded-xl border p-4 text-sm" style={{ borderColor: tokens.border, color: tokens.muted }}>
+            <p><strong style={{ color: tokens.ink }}>Option 1:</strong> only people who checked in.</p>
+            <p className="mt-2"><strong style={{ color: tokens.ink }}>Option 2:</strong> everyone that was booked (including not checked in / awaiting confirmation / no-show).</p>
+            <p className="mt-2">Each row includes shift status and expected pay (NGN), whether or not the shift was filled.</p>
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="secondary" disabled={busy} onClick={() => void exportAccountability("checked_in")}>
+              Checked in only
+            </Button>
+            <Button disabled={busy} onClick={() => void exportAccountability("booked")}>
+              Everyone booked
             </Button>
           </div>
         </div>

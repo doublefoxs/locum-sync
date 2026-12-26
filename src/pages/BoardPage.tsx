@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addMonths, format } from "date-fns";
-import { ChevronLeft, ChevronRight, Trash2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, Trash2, X } from "lucide-react";
 import { ClaimModal } from "../components/ClaimModal";
 import { MyShiftModal } from "../components/MyShiftModal";
 import { RosterGrid } from "../components/RosterGrid";
@@ -10,6 +10,7 @@ import { Banner, Button, Modal, Select, Spinner } from "../components/ui";
 import { useSession } from "../context/SessionContext";
 import { api, ApiError } from "../lib/api";
 import { naira } from "../lib/format";
+import { downloadCsv, openPrintWindow, toCsv } from "../lib/export";
 import { tokens } from "../lib/tokens";
 import type {
   AccessResponse,
@@ -211,7 +212,10 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
         if (access) {
           setMembers(
             access.entries
-              .filter((entry) => entry.status === "active")
+              .filter(
+                (entry) =>
+                  entry.status === "active" && entry.roleOnRoster === "member",
+              )
               .map((entry) => ({ staffId: entry.staffId, fullName: entry.fullName })),
           );
         }
@@ -296,7 +300,10 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
     })();
   };
 
-  const bulkMark = async (cells: { unitId: string; date: string }[]) => {
+  const bulkMark = async (
+    cells: { unitId: string; date: string }[],
+    options?: { audience?: "all" | "selected"; targetStaffIds?: string[] },
+  ) => {
     if (!rosterId || cells.length === 0) return;
     await run(
       async () => {
@@ -309,7 +316,20 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
         for (const [unitId, dates] of grouped) {
           await api("/slots/bulk", {
             method: "POST",
-            body: { rosterId, unitId, dates },
+            body: {
+              rosterId,
+              unitId,
+              dates,
+              ...(options?.audience
+                ? {
+                    audience: options.audience,
+                    targetStaffIds:
+                      options.audience === "selected"
+                        ? options.targetStaffIds ?? []
+                        : undefined,
+                  }
+                : {}),
+            },
           });
         }
       },
@@ -324,6 +344,54 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
         await api("/slots/vacate", {
           method: "POST",
           body: { slotIds },
+        });
+      },
+      { rethrow: true },
+    );
+  };
+
+  const bulkRemove = async (slotIds: string[]) => {
+    if (slotIds.length === 0) return;
+    await run(
+      async () => {
+        await api("/slots/bulk-remove", {
+          method: "POST",
+          body: { slotIds },
+        });
+      },
+      { rethrow: true },
+    );
+  };
+
+  const bulkRestore = async (slotIds: string[]) => {
+    if (slotIds.length === 0) return;
+    await run(
+      async () => {
+        await api("/slots/restore", {
+          method: "POST",
+          body: { slotIds },
+        });
+      },
+      { rethrow: true },
+    );
+  };
+
+  const bulkPublish = async (
+    slotIds: string[],
+    audience: "all" | "selected",
+    targetStaffIds?: string[],
+  ) => {
+    if (slotIds.length === 0) return;
+    await run(
+      async () => {
+        await api("/slots/publish", {
+          method: "POST",
+          body: {
+            slotIds,
+            audience,
+            targetStaffIds:
+              audience === "selected" ? targetStaffIds ?? [] : undefined,
+          },
         });
       },
       { rethrow: true },
@@ -362,11 +430,12 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
     });
   };
 
-  const removeSlot = (slot: BoardSlot) => {
-    if (!window.confirm(`Remove the shift on ${slot.slotDate}?`)) return;
+  const removeSlot = (slot: BoardSlot): boolean => {
+    if (!window.confirm(`Remove the shift on ${slot.slotDate}?`)) return false;
     void run(async () => {
       await api(`/slots/${slot.id}`, { method: "DELETE" });
     });
+    return true;
   };
 
   const removeUnit = () => {
@@ -382,6 +451,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
   const displaySlots = doctorFilter && doctorFilter !== "all" ? filteredSlots : board?.slots ?? [];
   const openSlots = displaySlots.filter(
     (slot) =>
+      !slot.isDraft &&
       slot.payNgn > 0 &&
       slot.taken < slot.capacity &&
       (mode === "admin" || (!slot.myAssignmentId && !slot.overlapsMine)),
@@ -396,6 +466,155 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
   const totalPay = displaySlots
     .filter((slot) => slot.myAssignmentId)
     .reduce((sum, slot) => sum + slot.payNgn, 0);
+  const openPay = displaySlots
+    .filter((slot) => !slot.isDraft)
+    .reduce((sum, slot) => sum + slot.payNgn * slot.capacity, 0);
+
+  const exportRotaCsv = () => {
+    if (!board) return;
+    const header = [
+      "Date",
+      "Unit",
+      "Status",
+      "Doctor(s)",
+      "Seats taken",
+      "Capacity",
+      "Pay (NGN)",
+      "Start",
+      "End",
+      "Visibility",
+      "Draft",
+      "Needs reconfirmation",
+      "Added manually",
+    ];
+    const rows: Array<Array<unknown>> = [header];
+    const slotMap = new Map<string, BoardSlot[]>();
+    for (const slot of displaySlots) {
+      const key = `${slot.unitId}|${slot.slotDate}`;
+      const list = slotMap.get(key) ?? [];
+      list.push(slot);
+      slotMap.set(key, list);
+    }
+    const units = board.units;
+    const [y, m] = month.split("-").map(Number);
+    const days = new Date(y, m, 0).getDate();
+    for (let d = 1; d <= days; d++) {
+      const date = `${month}-${String(d).padStart(2, "0")}`;
+      for (const unit of units) {
+        const cellSlots = slotMap.get(`${unit.id}|${date}`) ?? [];
+        if (cellSlots.length === 0) {
+          rows.push([date, unit.name, "No shift", "", "", "", unit.defaultPayNgn || "", "", "", "", "No", "No", "No"]);
+          continue;
+        }
+        for (const slot of cellSlots) {
+          const status = slot.isDraft
+            ? "Draft"
+            : slot.taken >= slot.capacity
+              ? "Taken"
+              : "Needs cover";
+          const doctors = (slot.claimants ?? []).map((c) => c.fullName).join("; ");
+          const needsReconfirm = (slot.claimants ?? []).some(
+            (c) => c.status === "pending_reconfirmation",
+          );
+          const manual = (slot.claimants ?? []).some((c) => c.isPlaceholder);
+          rows.push([
+            date,
+            unit.name,
+            status,
+            doctors,
+            slot.taken,
+            slot.capacity,
+            slot.payNgn,
+            slot.startAt,
+            slot.endAt,
+            slot.visibility === "targeted" ? "Targeted (early access)" : "All doctors",
+            slot.isDraft ? "Yes" : "No",
+            needsReconfirm ? "Yes" : "No",
+            manual ? "Yes" : "No",
+          ]);
+        }
+      }
+    }
+    const suffix = doctorFilter ? "-filtered" : "";
+    downloadCsv(`rota-${rosterName.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-${month}${suffix}.csv`, toCsv(rows));
+  };
+
+  const exportRotaPdf = () => {
+    if (!board) return;
+    const units = board.units;
+    const slotMap = new Map<string, BoardSlot[]>();
+    for (const slot of displaySlots) {
+      const key = `${slot.unitId}|${slot.slotDate}`;
+      const list = slotMap.get(key) ?? [];
+      list.push(slot);
+      slotMap.set(key, list);
+    }
+    const [y, m] = month.split("-").map(Number);
+    const days = new Date(y, m, 0).getDate();
+    const esc = (v: unknown) =>
+      String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    const cellStyle = (slot: BoardSlot | null) => {
+      if (!slot) return "background:#EEF0F6;color:#7C8499;";
+      if (slot.isDraft) return "background:#F6F6FA;color:#47515B;border:1px dashed #7C8499;";
+      const hasPending = (slot.claimants ?? []).some((c) => c.status === "pending_reconfirmation");
+      if (hasPending) return "background:#FFF6E5;color:#8A5200;";
+      if (slot.taken >= slot.capacity) return "background:#ECEEFA;color:#2E3A8C;font-weight:700;";
+      return "background:#FFF6E5;color:#8A5200;";
+    };
+    const cellLabel = (slot: BoardSlot | null) => {
+      if (!slot) return "—";
+      if (slot.isDraft) return "Draft";
+      const names = (slot.claimants ?? []).map((c) => c.fullName).filter(Boolean);
+      const pending = (slot.claimants ?? []).some((c) => c.status === "pending_reconfirmation");
+      const name = names.join(", ");
+      if (pending) return `Reconfirm: ${name || "Unassigned"}`;
+      if (slot.taken >= slot.capacity) return name || "Filled";
+      if (slot.taken > 0) return `${name} (${slot.taken}/${slot.capacity})`;
+      if (slot.visibility === "targeted") {
+        const targets = (slot.targetNames ?? []).filter(Boolean).join(", ");
+        return targets ? `Early access: ${targets}` : "Early access";
+      }
+      return "Needs cover";
+    };
+    const rowsHtml = Array.from({ length: days }, (_, i) => {
+      const date = `${month}-${String(i + 1).padStart(2, "0")}`;
+      const cells = units
+        .map((unit) => {
+          const list = slotMap.get(`${unit.id}|${date}`) ?? [];
+          const slot = list[list.length - 1] ?? null;
+          return `<td style="${cellStyle(slot)}">${esc(cellLabel(slot))}</td>`;
+        })
+        .join("");
+      return `<tr><td class="date">${esc(date)}</td>${cells}</tr>`;
+    }).join("");
+    const headerCells = units
+      .map((u) => `<th>${esc(u.name)}<div style="font-size:9px;font-weight:400;opacity:.85;">${esc(u.durationLabel)}</div></th>`)
+      .join("");
+    const filterLabel = doctorFilter
+      ? ` · Doctor filter: ${esc(allDoctors.find((d) => d.staffId === doctorFilter)?.fullName ?? "Selected doctor")}`
+      : "";
+    openPrintWindow(
+      `Rota ${rosterName} ${month}`,
+      `
+      <h1>${esc(rosterName)} — Rota</h1>
+      <p class="meta">${esc(month)}${filterLabel} · Exported ${esc(new Date().toLocaleString())}</p>
+      <div class="legend">
+        <span><span class="swatch" style="background:#FFF6E5;border-color:#F2CE85;"></span>Needs cover / reconfirm</span>
+        <span><span class="swatch" style="background:#ECEEFA;border-color:#2E3A8C;"></span>Taken / filled</span>
+        <span><span class="swatch" style="background:#F6F6FA;border-color:#7C8499;border-style:dashed;"></span>Draft</span>
+        <span><span class="swatch" style="background:#EEF0F6;border-color:#E2E4EE;"></span>No shift</span>
+      </div>
+      <table>
+        <thead><tr><th class="date">Date</th>${headerCells}</tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      `,
+    );
+  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -429,7 +648,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           )}
         </div>
         {allDoctors.length > 0 && (
-          <div className="relative" ref={doctorFilterRef} style={{ minWidth: 220 }}>
+          <div className="relative w-full sm:w-[22rem] sm:max-w-[45%]" ref={doctorFilterRef}>
             <label className="text-[11px] font-semibold mb-1 block" style={{ color: tokens.muted }}>
               Search doctor
             </label>
@@ -443,7 +662,8 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
                   setDoctorDropdownOpen(true);
                 }}
                 onFocus={() => setDoctorDropdownOpen(true)}
-                placeholder="All providers"
+                placeholder="Search by name"
+                title={doctorFilter ? (allDoctors.find((d) => d.staffId === doctorFilter)?.fullName ?? doctorSearch) : doctorSearch}
                 className="w-full rounded-xl px-3 py-2 text-sm outline-none pr-10"
                 style={{
                   background: tokens.surface,
@@ -489,21 +709,33 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
             )}
           </div>
         )}
-        <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
-          <button type="button" onClick={() => shiftMonth(-1)} className="flex h-8 w-8 items-center justify-center rounded-lg" style={{ color: tokens.muted }} aria-label="Previous month">
-            <ChevronLeft size={16} />
-          </button>
-          <div className="min-w-28 text-center text-xs font-bold" style={{ color: tokens.ink }}>
-            {format(new Date(`${month}-01T12:00:00`), "MMMM yyyy")}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 rounded-xl p-1" style={{ background: tokens.surface, border: `1px solid ${tokens.border}` }}>
+            <button type="button" onClick={() => shiftMonth(-1)} className="flex h-8 w-8 items-center justify-center rounded-lg" style={{ color: tokens.muted }} aria-label="Previous month">
+              <ChevronLeft size={16} />
+            </button>
+            <div className="min-w-28 text-center text-xs font-bold" style={{ color: tokens.ink }}>
+              {format(new Date(`${month}-01T12:00:00`), "MMMM yyyy")}
+            </div>
+            <button type="button" onClick={() => shiftMonth(1)} className="flex h-8 w-8 items-center justify-center rounded-lg" style={{ color: tokens.muted }} aria-label="Next month">
+              <ChevronRight size={16} />
+            </button>
           </div>
-          <button type="button" onClick={() => shiftMonth(1)} className="flex h-8 w-8 items-center justify-center rounded-lg" style={{ color: tokens.muted }} aria-label="Next month">
-            <ChevronRight size={16} />
-          </button>
+          {mode === "admin" ? (
+            <>
+              <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={exportRotaCsv} disabled={!board}>
+                Export CSV
+              </Button>
+              <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={exportRotaPdf} disabled={!board}>
+                Export PDF
+              </Button>
+            </>
+          ) : null}
         </div>
       </div>
       <p className="text-xs -mt-2" style={{ color: tokens.muted }}>
         {mode === "admin"
-          ? "Build the board, share targeted shifts and manage staff access."
+          ? "Build the board, draft and publish shifts to everyone or selected doctors first, and manage staff access."
           : "Tap an open shift to claim it, or select several and claim them together."}
       </p>
 
@@ -532,7 +764,7 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           <div className="text-[10px] font-semibold" style={{ color: tokens.muted }}>{mode === "admin" ? "Open pay" : "Your month pay"}</div>
           <div className="truncate text-sm font-extrabold" style={{ color: tokens.ink }}>
             {mode === "admin"
-              ? naira(displaySlots.reduce((sum, slot) => sum + slot.payNgn * slot.capacity, 0))
+              ? naira(openPay)
               : naira(totalPay)}
           </div>
         </div>
@@ -612,6 +844,10 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           onRemoveUnit={mode === "admin" ? setDeleteTarget : undefined}
           onBulkMark={mode === "admin" ? bulkMark : undefined}
           onBulkVacate={mode === "admin" ? bulkVacate : undefined}
+          onBulkRemove={mode === "admin" ? bulkRemove : undefined}
+          onBulkRestore={mode === "admin" ? bulkRestore : undefined}
+          onBulkPublish={mode === "admin" ? bulkPublish : undefined}
+          members={mode === "admin" ? members : undefined}
           onBulkClaim={mode === "staff" ? bulkClaim : undefined}
           onReorderUnits={mode === "admin" ? reorderUnits : undefined}
           onAddUnit={mode === "admin" ? () => setUnitEditor({ mode: "create", unit: null }) : undefined}
@@ -655,6 +891,11 @@ export function BoardPage({ mode }: { mode: "staff" | "admin" }) {
           timezone={board?.roster.timezone ?? "Africa/Lagos"}
           members={members}
           onClose={() => setEditor(null)}
+          onRemove={() => {
+            if (editor.slot && editor.slot.taken === 0 && removeSlot(editor.slot)) {
+              setEditor(null);
+            }
+          }}
           onSaved={async () => {
             const next = await load();
             await refresh();
