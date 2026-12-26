@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowRight, ShieldCheck } from "lucide-react";
 import { useSession } from "../context/SessionContext";
 import { authErrorMessage, signInEmail } from "../lib/authClient";
@@ -9,6 +9,13 @@ import { Banner, Button, Field, LogoMark, TextInput } from "../components/ui";
 export function LoginPage() {
   const { me, loading, refresh } = useSession();
   const navigate = useNavigate();
+  const location = useLocation();
+  const from = (
+    location.state as {
+      from?: { pathname: string; search?: string; hash?: string };
+    } | null
+  )?.from;
+  const returnTo = from ? `${from.pathname}${from.search ?? ""}${from.hash ?? ""}` : null;
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -16,9 +23,9 @@ export function LoginPage() {
 
   useEffect(() => {
     if (!loading && me) {
-      navigate(me.isAdmin ? "/admin" : "/app", { replace: true });
+      navigate(returnTo ?? (me.isAdmin ? "/admin" : "/app"), { replace: true });
     }
-  }, [loading, me, navigate]);
+  }, [loading, me, navigate, returnTo]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -35,7 +42,7 @@ export function LoginPage() {
         navigate("/pending", { replace: true });
         return;
       }
-      navigate(next.isAdmin ? "/admin" : "/app", { replace: true });
+      navigate(returnTo ?? (next.isAdmin ? "/admin" : "/app"), { replace: true });
     } catch (err) {
       setError(authErrorMessage(err));
     } finally {

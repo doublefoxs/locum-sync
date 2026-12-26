@@ -18,6 +18,7 @@ import {
   attendanceTone,
   clockTime,
   dateTimeToIso,
+  isFutureDateTime,
   localDateTimeInput,
 } from "../lib/attendance";
 import { longDateLabel } from "../lib/format";
@@ -135,6 +136,10 @@ export function AdminAttendancePage() {
     const signOutAt = dateTimeToIso(signOut);
     if (!signInAt && !signOutAt) {
       setError("Enter a sign-in or sign-out time.");
+      return;
+    }
+    if (isFutureDateTime(signOut)) {
+      setError("Sign-out time cannot be in the future. The latest allowed time is now.");
       return;
     }
     setSaving(true);
@@ -398,10 +403,11 @@ export function AdminAttendancePage() {
               onChange={(event) => setSignIn(event.target.value)}
             />
           </Field>
-          <Field label="Sign-out time">
+          <Field label="Sign-out time" hint="Cannot be in the future.">
             <TextInput
               type="datetime-local"
               value={signOut}
+              max={localDateTimeInput()}
               onChange={(event) => setSignOut(event.target.value)}
             />
           </Field>

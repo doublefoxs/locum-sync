@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { CalendarDays, ChevronLeft, ChevronRight, Eye, EyeOff, LogOut, ScanLine } from "lucide-react";
+import {
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  LogOut,
+  RefreshCw,
+  ScanLine,
+  WifiOff,
+} from "lucide-react";
 import {
   Banner,
   Button,
@@ -14,11 +24,12 @@ import {
   Textarea,
 } from "../components/ui";
 import { LogoMark } from "../components/ui";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, NETWORK_ERROR_MESSAGE } from "../lib/api";
 import {
   attendanceTone,
   clockTime,
   dateTimeToIso,
+  isFutureDateTime,
   localDateTimeInput,
 } from "../lib/attendance";
 import { clearDeskSession, getDeskSession, setDeskSession } from "../lib/deskSession";
@@ -61,7 +72,13 @@ export function DeskPage() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
   const [error, setError] = useState("");
+  const [errorCode, setErrorCode] = useState("");
   const [loginError, setLoginError] = useState("");
+  const [loginErrorCode, setLoginErrorCode] = useState("");
+  const [online, setOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine,
+  );
+  const [checking, setChecking] = useState(false);
   const [feed, setFeed] = useState<DeskFeedResponse | null>(null);
   const [qr, setQr] = useState<DeskTokenResponse | null>(null);
   const [qrLoadedAt, setQrLoadedAt] = useState(0);
@@ -97,14 +114,17 @@ export function DeskPage() {
       setQr(nextQr);
       setQrLoadedAt(Date.now());
       setError("");
+      setErrorCode("");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         clearDeskSession();
         setSession(null);
         setLoginError(err.message || "This desk session ended. Sign in again.");
+        setLoginErrorCode(err.code ?? "");
         return;
       }
       setError(err instanceof ApiError ? err.message : "Could not load the desk screen.");
+      setErrorCode(err instanceof ApiError ? err.code ?? "" : "");
     }
   }, []);
 
@@ -143,6 +163,7 @@ export function DeskPage() {
         clearDeskSession();
         setSession(null);
         setLoginError(err.message || "This desk session ended. Sign in again.");
+        setLoginErrorCode(err.code ?? "");
         return;
       }
       setBoardError(err instanceof ApiError ? err.message : "Could not load the board.");
@@ -152,16 +173,29 @@ export function DeskPage() {
   }, [session, boardRosterId, boardMonth]);
 
   useEffect(() => {
+    const update = () => setOnline(navigator.onLine);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+
+  useEffect(() => {
     if (tab === "board") void loadBoard();
   }, [tab, loadBoard]);
 
   const login = useCallback(async () => {
     setLoginBusy(true);
     setLoginError("");
+    setLoginErrorCode("");
     try {
       const response = await api<DeskLoginResponse>("/desk/login", {
         method: "POST",
         auth: false,
+        // Signing in is safe to retry, so ride out a brief network blip.
+        retries: 1,
         body: {
           // Secrets are base64url. Strip stray spaces/newlines from pasted text.
           deviceId: deviceId.replace(/\s+/g, ""),
@@ -172,11 +206,57 @@ export function DeskPage() {
       setSession(response);
       setSecret("");
     } catch (err) {
-      setLoginError(err instanceof ApiError ? err.message : "Could not sign in this desk device.");
+      if (err instanceof ApiError) {
+        setLoginError(err.message);
+        setLoginErrorCode(err.code ?? "");
+      } else {
+        setLoginError("Could not sign in this desk device.");
+        setLoginErrorCode("");
+      }
     } finally {
       setLoginBusy(false);
     }
   }, [deviceId, secret]);
+
+  const checkConnection = async () => {
+    setChecking(true);
+    try {
+      await api("/health", { auth: false, retries: 0, timeoutMs: 10_000 });
+      setOnline(true);
+      setLoginError("The Locum Sync server is reachable. Try signing in again.");
+      setLoginErrorCode("CONNECTION_OK");
+    } catch (err) {
+      setOnline(navigator.onLine);
+      setLoginError(
+        err instanceof ApiError ? err.message : NETWORK_ERROR_MESSAGE,
+      );
+      setLoginErrorCode(
+        err instanceof ApiError ? err.code ?? "NETWORK_ERROR" : "NETWORK_ERROR",
+      );
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  /**
+   * Last-resort recovery for a device that still runs an old cached app after
+   * an update. Sessions live in localStorage, so this only clears the PWA
+   * cache, not the desk login.
+   */
+  const resetCachedApp = async () => {
+    try {
+      if ("serviceWorker" in navigator) {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(registrations.map((registration) => registration.unregister()));
+      }
+      if ("caches" in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((key) => caches.delete(key)));
+      }
+    } finally {
+      window.location.reload();
+    }
+  };
 
   // A provisioning link signs this tablet in automatically, then the
   // one-time secret is dropped from the address bar.
@@ -201,6 +281,9 @@ export function DeskPage() {
     setFeed(null);
     setQr(null);
     setError("");
+    setErrorCode("");
+    setLoginError("");
+    setLoginErrorCode("");
   };
 
   const openManual = (shift: DeskShift) => {
@@ -219,8 +302,13 @@ export function DeskPage() {
       setError("Enter a sign-in or sign-out time.");
       return;
     }
+    if (isFutureDateTime(manualSignOut)) {
+      setError("Sign-out time cannot be in the future. The latest allowed time is now.");
+      return;
+    }
     setManualBusy(true);
     setError("");
+    setErrorCode("");
     try {
       await api("/attendance/manual", {
         method: "POST",
@@ -238,6 +326,7 @@ export function DeskPage() {
       await load(session);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not save attendance.");
+      setErrorCode(err instanceof ApiError ? err.code ?? "" : "");
     } finally {
       setManualBusy(false);
     }
@@ -264,9 +353,42 @@ export function DeskPage() {
               </div>
             </div>
           </div>
-          {loginError ? (
+          {!online ? (
             <div className="mb-3">
-              <Banner tone="error">{loginError}</Banner>
+              <Banner tone="warning">
+                <span className="inline-flex items-center gap-2">
+                  <WifiOff size={14} />
+                  This device is offline. Reconnect to the internet, then try again.
+                </span>
+              </Banner>
+            </div>
+          ) : null}
+          {loginError ? (
+            <div className="mb-3 flex flex-col gap-2">
+              <Banner tone={loginErrorCode === "CONNECTION_OK" ? "success" : "error"}>
+                {loginError}
+              </Banner>
+              {loginErrorCode === "NETWORK_ERROR" || loginErrorCode === "TIMEOUT" ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<RefreshCw size={13} />}
+                    loading={loginBusy}
+                    onClick={() => void login()}
+                  >
+                    Try again
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={checking}
+                    onClick={() => void checkConnection()}
+                  >
+                    Test connection
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : null}
           <div className="flex flex-col gap-4">
@@ -306,6 +428,21 @@ export function DeskPage() {
             >
               Open front desk
             </Button>
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+              style={{ color: tokens.muted }}
+            >
+              <span>
+                On a work laptop away from the office? Turn off any VPN or proxy.
+              </span>
+              <button
+                type="button"
+                className="underline"
+                onClick={() => void resetCachedApp()}
+              >
+                Clear cached app
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -314,6 +451,11 @@ export function DeskPage() {
 
   const refreshMs = qr?.refreshInMs ?? 20_000;
   const remaining = Math.max(0, 100 - ((now - qrLoadedAt) / refreshMs) * 100);
+  // Encode a link (not the bare token) so a phone camera can open the sync
+  // attendance page directly. The in-app scanner accepts both forms.
+  const qrLink = qr
+    ? `${window.location.origin}/app/attendance?qr=${encodeURIComponent(qr.token)}`
+    : "";
 
   return (
     <div className="min-h-screen" style={{ background: tokens.bg }}>
@@ -367,12 +509,12 @@ export function DeskPage() {
                 Staff sign-in / sign-out
               </div>
               <div className="mt-1 text-xs" style={{ color: tokens.muted }}>
-                Ask the doctor to scan this code with their Locum Sync app.
+                Scan with your phone camera or the Locum Sync app.
               </div>
               <div className="mt-5 flex justify-center">
                 {qr ? (
                   <div className="rounded-2xl bg-white p-4" style={{ border: `1px solid ${tokens.border}` }}>
-                    <QRCodeSVG value={qr.token} size={220} level="M" includeMargin={false} />
+                    <QRCodeSVG value={qrLink} size={236} level="M" includeMargin={false} />
                   </div>
                 ) : (
                   <div className="flex h-[252px] w-[252px] items-center justify-center rounded-2xl">
@@ -400,7 +542,23 @@ export function DeskPage() {
             </section>
 
             <div className="flex flex-col gap-5">
-              {error ? <Banner tone="error">{error}</Banner> : null}
+              {error ? (
+                <div className="flex flex-col gap-2">
+                  <Banner tone="error">{error}</Banner>
+                  {errorCode === "NETWORK_ERROR" || errorCode === "TIMEOUT" ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<RefreshCw size={13} />}
+                      onClick={() => {
+                        if (session) void load(session);
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
 
               <section
                 className="rounded-2xl p-5 shadow-sm"
@@ -613,10 +771,11 @@ export function DeskPage() {
               onChange={(event) => setManualSignIn(event.target.value)}
             />
           </Field>
-          <Field label="Sign-out time" hint="Leave blank if only recording sign-in.">
+          <Field label="Sign-out time" hint="Leave blank if only recording sign-in. Cannot be in the future.">
             <TextInput
               type="datetime-local"
               value={manualSignOut}
+              max={localDateTimeInput(new Date(now))}
               onChange={(event) => setManualSignOut(event.target.value)}
             />
           </Field>
