@@ -1,5 +1,5 @@
 import { lazy, Suspense, type ReactNode } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Shell } from "./components/Shell";
 import { SessionProvider, useSession } from "./context/SessionContext";
 import { tokens } from "./lib/tokens";
@@ -71,8 +71,9 @@ function RequireSession({
   admin?: boolean;
 }) {
   const { me, loading } = useSession();
+  const location = useLocation();
   if (loading) return <Loader />;
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <Navigate to="/login" replace state={{ from: location }} />;
   if (admin && !me.isAdmin) return <Navigate to="/app" replace />;
   if (
     !admin &&
