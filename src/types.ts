@@ -108,6 +108,7 @@ export type BoardSlot = {
   payNgn: number;
   capacity: number;
   visibility: "broadcast" | "targeted";
+  isDraft: boolean;
   version: number;
   taken: number;
   targetedToMe: boolean;
