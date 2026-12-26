@@ -116,6 +116,37 @@ function isLate(startAt: string, graceMinutes: number, at: Date): boolean {
   return at.getTime() > new Date(startAt).getTime() + graceMs;
 }
 
+/**
+ * Manual attendance must describe something that already happened: a future
+ * sign-out time is never valid (at most "now" is allowed).
+ */
+export function assertManualAttendanceTimes(input: {
+  signInAt: string | null;
+  signOutAt: string | null;
+  now?: Date;
+}): void {
+  if (!input.signInAt && !input.signOutAt) {
+    throw new HttpError(400, "Enter a sign-in or sign-out time.", "VALIDATION_ERROR");
+  }
+  if (
+    input.signInAt &&
+    input.signOutAt &&
+    new Date(input.signOutAt).getTime() < new Date(input.signInAt).getTime()
+  ) {
+    throw new HttpError(400, "Sign-out cannot be before sign-in.", "VALIDATION_ERROR");
+  }
+  if (input.signOutAt) {
+    const now = input.now ?? new Date();
+    if (new Date(input.signOutAt).getTime() > now.getTime()) {
+      throw new HttpError(
+        400,
+        "Sign-out time cannot be in the future. The latest allowed time is now.",
+        "FUTURE_SIGN_OUT",
+      );
+    }
+  }
+}
+
 export function attendanceState(
   assignment: Pick<AssignmentRow, "status" | "start_at" | "grace_minutes">,
   attendance: Pick<AttendanceRow, "sign_in_at" | "sign_out_at" | "sign_in_late"> | null,
@@ -228,6 +259,7 @@ export async function findEligibleAssignments(
      where a.staff_id = $1
        and a.status in ('booked','checked_in')
        and at.sign_out_at is null
+       and s.slot_date <= (current_timestamp at time zone h.timezone)::date
        and ($2::uuid is null or a.id = $2::uuid)
      order by s.start_at asc`,
     [staffId, assignmentId ?? null],
@@ -327,17 +359,13 @@ export async function recordManualAttendance(input: {
   actorStaffId: string | null;
   actorDeviceId: string | null;
   expectedHospitalId?: string | null;
+  now?: Date;
 }): Promise<ScanResult> {
-  if (!input.signInAt && !input.signOutAt) {
-    throw new HttpError(400, "Enter a sign-in or sign-out time.", "VALIDATION_ERROR");
-  }
-  if (
-    input.signInAt &&
-    input.signOutAt &&
-    new Date(input.signOutAt).getTime() < new Date(input.signInAt).getTime()
-  ) {
-    throw new HttpError(400, "Sign-out cannot be before sign-in.", "VALIDATION_ERROR");
-  }
+  assertManualAttendanceTimes({
+    signInAt: input.signInAt,
+    signOutAt: input.signOutAt,
+    now: input.now,
+  });
 
   return tx(async (client) => {
     const assignment = await loadAssignment(client, input.assignmentId);
